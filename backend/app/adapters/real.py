@@ -1,0 +1,392 @@
+"""Реальный адаптер для мини-ПК.
+
+Уже работает: метрики системы (/proc, /sys), WAN, устройства (ip neigh + аренды dnsmasq),
+проверка доступности домена (TLS), тест DNS, отключение/включение обхода (systemctl).
+Пока не подключено (вернёт 501 / пустой список): sing-box, AdGuard, zapret.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import Counter
+import os
+import shutil
+import socket
+import ssl
+import time
+from pathlib import Path
+from typing import AsyncIterator
+
+from ..dnslog import parse
+from ..zapret2 import load_catalog, write_lists
+from ..probe import deep_probe
+from ..models import Connection, Device, DnsConfig, DnsQuery, Node, Probe
+from .base import Backend, NotAvailable
+
+LAN_IFACES = ("enp2s0", "enp3s0", "enp4s0")
+LEASES = "/var/lib/misc/dnsmasq.leases"
+HIST_LEN = 60
+
+
+async def _run(*cmd: str, timeout: float = 10) -> tuple[int, str]:
+    try:
+        p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    except OSError as e:  # нет такой программы (например, на машине разработчика)
+        return 127, str(e)
+    try:
+        out, _ = await asyncio.wait_for(p.communicate(), timeout)
+    except asyncio.TimeoutError:
+        p.kill()
+        return 124, "timeout"
+    return p.returncode or 0, out.decode(errors="replace")
+
+
+class RealBackend(Backend):
+    vpn_groups: list[str] = []
+
+    @property
+    def zapret_profiles(self) -> list[str]:  # порядок = порядок перебора при автоподборе
+        try:
+            return [s["id"] for s in load_catalog()]
+        except (OSError, ValueError):
+            return []
+
+    def __init__(self, settings):
+        self.s = settings
+        self._cpu_prev: tuple[int, int] | None = None
+        self._net_prev: tuple[float, int, int] | None = None
+        self._rx = self._tx = 0.0
+        self._hist: dict[str, list[float]] = {k: [] for k in ("rx", "tx", "cpu", "ram", "temp")}
+        self._hist_last = 0.0
+        self._dev_prev: dict[str, tuple[float, int, int]] = {}
+
+    # ---- обход и раздельные службы ----
+    SERVICES = {"zapret": ("zapret2", "Zapret (обход DPI)"), "vpn": ("sing-box", "VPN (sing-box)")}
+
+    async def _unit(self, sid: str) -> dict:
+        unit, title = self.SERVICES[sid]
+        rc, _ = await _run("systemctl", "cat", f"{unit}.service")
+        if rc != 0:
+            return {"id": sid, "title": title, "unit": unit, "installed": False, "enabled": False, "active": False}
+        en, _ = await _run("systemctl", "is-enabled", f"{unit}.service")
+        ac, _ = await _run("systemctl", "is-active", f"{unit}.service")
+        return {"id": sid, "title": title, "unit": unit, "installed": True, "enabled": en == 0, "active": ac == 0}
+
+    async def services(self) -> list[dict]:
+        return [await self._unit(s) for s in self.SERVICES]
+
+    async def set_service(self, sid: str, enabled: bool, run: bool) -> dict:
+        st = await self._unit(sid)
+        if not st["installed"]:
+            raise NotAvailable(f"{st['title']}: служба ещё не установлена на роутере")
+        cmd = ["enable", "--now"] if enabled and run else ["enable"] if enabled else ["disable", "--now"]
+        rc, out = await _run("sudo", "-n", "systemctl", *cmd, f"{st['unit']}.service", timeout=30)
+        if rc != 0:
+            raise RuntimeError(f"systemctl {' '.join(cmd)}: {out.strip()[-160:]}")
+        return await self._unit(sid)
+
+    async def set_bypass(self, enabled: bool) -> dict:
+        """Мастер-кнопка: останавливает все службы / запускает те, что включены (enabled)."""
+        res: dict[str, str] = {}
+        for unit in [x.strip() for x in self.s.bypass_services.split(",") if x.strip()]:
+            rc, _ = await _run("systemctl", "cat", f"{unit}.service")
+            if rc != 0:
+                res[unit] = "не установлена"
+                continue
+            if enabled:
+                en, _ = await _run("systemctl", "is-enabled", f"{unit}.service")
+                if en != 0:
+                    res[unit] = "выключена отдельно"
+                    continue
+            rc, out = await _run("sudo", "-n", "systemctl", "start" if enabled else "stop", f"{unit}.service", timeout=30)
+            res[unit] = "ok" if rc == 0 else f"ошибка: {out.strip()[-120:]}"
+        return {"enabled": enabled, "services": res}
+
+    # ---- система ----
+    @staticmethod
+    def _read(path: str) -> str:
+        try:
+            return Path(path).read_text()
+        except OSError:
+            return ""
+
+    def _cpu(self) -> tuple[float, list[float]]:
+        vals = []
+        for ln in self._read("/proc/stat").splitlines():
+            if ln.startswith("cpu"):
+                f = [int(x) for x in ln.split()[1:]]
+                vals.append((ln.split()[0], sum(f), f[3] + (f[4] if len(f) > 4 else 0)))
+        cur = {n: (t, i) for n, t, i in vals}
+        prev = getattr(self, "_cpu_all", {})
+        self._cpu_all = cur
+        pct = {}
+        for n, (t, i) in cur.items():
+            pt, pi = prev.get(n, (t, i))
+            dt = t - pt
+            pct[n] = round(100 * (1 - (i - pi) / dt), 1) if dt > 0 else 0.0
+        cores = [v for k, v in sorted(pct.items()) if k != "cpu"]
+        return pct.get("cpu", 0.0), cores
+
+    def _mem(self) -> tuple[int, int]:
+        m = {}
+        for ln in self._read("/proc/meminfo").splitlines():
+            k, _, v = ln.partition(":")
+            m[k] = int(v.split()[0]) * 1024 if v.strip() else 0
+        total = m.get("MemTotal", 0)
+        return total - m.get("MemAvailable", 0), total
+
+    def _temp(self) -> float | None:
+        best = None
+        for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+            try:
+                v = int(p.read_text()) / 1000
+                best = v if best is None else max(best, v)
+            except (OSError, ValueError):
+                pass
+        return best
+
+    @staticmethod
+    def _iface_bytes(name: str) -> tuple[int, int] | None:
+        for ln in Path("/proc/net/dev").read_text().splitlines()[2:]:
+            n, _, rest = ln.partition(":")
+            if n.strip() == name:
+                f = rest.split()
+                return int(f[0]), int(f[8])
+        return None
+
+    async def _wan(self) -> dict:
+        rc, out = await _run("ip", "-j", "addr", "show", "ppp0")
+        if rc == 0:
+            try:
+                d = json.loads(out)[0]
+                ip = next((a["local"] for a in d.get("addr_info", []) if a["family"] == "inet"), None)
+                return {"up": bool(ip), "proto": "pppoe", "ip": ip or "—", "mtu": d.get("mtu", 0), "link_mbps": 1000, "iface": "ppp0"}
+            except (ValueError, IndexError, KeyError):
+                pass
+        return {"up": False, "proto": "pppoe", "ip": "—", "mtu": 0, "link_mbps": 1000, "iface": "enp5s0"}
+
+    async def system(self) -> dict:
+        now = time.time()
+        wan = await self._wan()
+        iface = wan["iface"] if wan["up"] else "enp5s0"
+        b = self._iface_bytes(iface)
+        if b and self._net_prev and now > self._net_prev[0]:
+            dt = now - self._net_prev[0]
+            self._rx, self._tx = max(0, (b[0] - self._net_prev[1]) / dt), max(0, (b[1] - self._net_prev[2]) / dt)
+        if b:
+            self._net_prev = (now, b[0], b[1])
+        cpu, cores = self._cpu()
+        used, total = self._mem()
+        temp = self._temp()
+        if now - self._hist_last >= 1.5:
+            self._hist_last = now
+            for k, v in (("rx", self._rx), ("tx", self._tx), ("cpu", cpu), ("ram", 100 * used / total if total else 0), ("temp", temp or 0)):
+                self._hist[k].append(round(v, 1))
+                del self._hist[k][:-HIST_LEN]
+        disk = shutil.disk_usage("/")
+        try:
+            load = list(os.getloadavg())
+        except OSError:
+            load = [0, 0, 0]
+        up = self._read("/proc/uptime").split()
+        return {"uptime_s": int(float(up[0])) if up else 0, "wan": {k: v for k, v in wan.items() if k != "iface"},
+                "rx_bps": int(self._rx), "tx_bps": int(self._tx),
+                "cpu": {"total": cpu, "cores": cores, "load": [round(x, 2) for x in load]},
+                "ram": {"used": used, "total": total}, "disk": {"used": disk.used, "total": disk.total},
+                "temp_c": round(temp, 1) if temp is not None else None,
+                "history": {k: list(v) for k, v in self._hist.items()}}
+
+    # ---- устройства ----
+    def _leases(self) -> dict[str, str]:
+        out = {}
+        for ln in self._read(LEASES).splitlines():
+            f = ln.split()
+            if len(f) >= 4:
+                out[f[1].lower()] = f[3] if f[3] != "*" else ""
+        return out
+
+    async def _traffic(self) -> dict[str, tuple[int, int]]:
+        """ip -> (rx_bps, tx_bps) по счётчикам nft (таблица netpanel_acct); считаем скорость между вызовами."""
+        rc, out = await _run("sudo", "-n", "nft", "-j", "list", "table", "inet", "netpanel_acct", timeout=5)
+        if rc != 0:
+            return {}
+        try:
+            items = json.loads(out)["nftables"]
+        except (ValueError, KeyError):
+            return {}
+        cur: dict[str, list[int]] = {}
+        for it in items:
+            st = it.get("set")
+            if not st or st.get("name") not in ("up", "down"):
+                continue
+            for el in st.get("elem", []):
+                e = el.get("elem") if isinstance(el, dict) else None
+                if not e:
+                    continue
+                cur.setdefault(e["val"], [0, 0])[0 if st["name"] == "down" else 1] = e.get("counter", {}).get("bytes", 0)
+        now = time.time()
+        prev, t0 = getattr(self, "_tr_prev", ({}, now))
+        self._tr_prev = (cur, now)
+        dt = now - t0
+        if dt < 0.5:  # слишком частый опрос: отдаём прошлые значения
+            return getattr(self, "_tr_rate", {})
+        rate = {ip: (int(max(0, v[0] - prev.get(ip, v)[0]) * 8 / dt), int(max(0, v[1] - prev.get(ip, v)[1]) * 8 / dt)) for ip, v in cur.items()}
+        self._tr_rate = rate
+        return rate
+
+    async def devices(self) -> list[Device]:
+        names = self._leases()
+        res, now = [], time.time()
+        traffic = await self._traffic()
+        dns_cnt = Counter(q.client for q in await self.dns_log(100000))
+        for dev in LAN_IFACES:
+            rc, out = await _run("ip", "-j", "neigh", "show", "dev", dev)
+            if rc != 0:
+                continue
+            try:
+                rows = json.loads(out)
+            except ValueError:
+                continue
+            for n in rows:
+                mac, ip = (n.get("lladdr") or "").lower(), n.get("dst", "")
+                if not mac or ":" in ip or "FAILED" in n.get("state", []):
+                    continue
+                online = any(st in n.get("state", []) for st in ("REACHABLE", "DELAY", "PROBE", "STALE"))
+                name = names.get(mac) or ("Cudy (Wi-Fi-роутер)" if ip == "192.168.60.10" else ip)
+                kind = "ap" if ip == "192.168.60.10" else "pc"
+                rx, tx = traffic.get(ip, (0, 0))
+                res.append(Device(mac=mac, name=name, ip=ip, kind=kind, online=online, rx_bps=rx, tx_bps=tx, dns_queries=dns_cnt.get(ip, 0)))
+        return res
+
+    # ---- проверки ----
+    async def probe(self, domain: str) -> Probe:
+        r = await asyncio.to_thread(deep_probe, domain)
+        return Probe(ok=r.ok, ms=r.ms, method=r.method, at=time.time(), kb=r.kb, detail=r.detail)
+
+    async def dns_test(self, cfg: DnsConfig) -> list[dict]:
+        def one(u) -> dict:
+            addr = u.address
+            t0 = time.time()
+            try:
+                if addr == "dhcp":  # DNS провайдера: проверяем системным резолвером
+                    socket.getaddrinfo("google.com", 443)
+                elif addr.startswith("https://"):
+                    host = addr.split("/")[2]
+                    socket.create_connection((host.split(":")[0], int(host.split(":")[1]) if ":" in host else 443), timeout=4).close()
+                elif addr.startswith("tls://"):
+                    host = addr[6:]
+                    socket.create_connection((host.split(":")[0], int(host.split(":")[1]) if ":" in host else 853), timeout=4).close()
+                else:
+                    host = addr.split(":")[0]
+                    q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06google\x03com\x00\x00\x01\x00\x01"
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+                        sk.settimeout(3)
+                        sk.sendto(q, (host, 53))
+                        sk.recv(512)
+                return {"name": u.name, "ok": True, "ms": int((time.time() - t0) * 1000)}
+            except OSError:
+                return {"name": u.name, "ok": False, "ms": None}
+        return await asyncio.gather(*(asyncio.to_thread(one, u) for u in cfg.upstreams if u.enabled))
+
+    # ---- ещё не подключено ----
+    async def nodes(self) -> list[Node]:
+        return []
+
+    async def select_node(self, group: str, name: str) -> bool:
+        raise NotAvailable("sing-box ещё не подключён")
+
+    def set_dns(self, cfg: DnsConfig) -> None:
+        self._dns_cfg = cfg
+
+    def _upstream_names(self) -> dict[str, str]:
+        out = {}
+        for u in getattr(self, "_dns_cfg", None).upstreams if getattr(self, "_dns_cfg", None) else []:
+            host = u.address.split("://")[-1].split("/")[0].split(":")[0]
+            out[host] = u.name
+        return out
+
+    def _client_names(self) -> dict[str, str]:
+        names = {"127.0.0.1": "мини-ПК", "192.168.60.10": "Cudy (Wi-Fi)"}
+        for ln in self._read(LEASES).splitlines():
+            f = ln.split()
+            if len(f) >= 4 and f[3] != "*":
+                names[f[2]] = f[3]
+        return names
+
+    async def dns_log_status(self) -> str | None:
+        p = Path(self.s.dns_log)
+        try:
+            with open(p, "rb"):
+                return None
+        except FileNotFoundError:
+            return f"Журнал DNS не включён. Выполните на мини-ПК один раз: sudo sh /opt/netpanel/current/deploy/enable-dns-log.sh"
+        except PermissionError:
+            return f"Нет доступа к {p}: повторите sudo sh /opt/netpanel/current/deploy/enable-dns-log.sh"
+
+    async def dns_log(self, limit: int = 100) -> list[DnsQuery]:
+        p = Path(self.s.dns_log)
+        try:
+            st = p.stat()
+            key = (st.st_mtime_ns, st.st_size, int(time.time() // 5))
+            if getattr(self, "_dl_key", None) != key:
+                with open(p, "rb") as f:
+                    f.seek(max(0, st.st_size - 4 * 1024 * 1024))  # последние ~4 МБ: хватает на десятки тысяч запросов
+                    data = f.read().decode("utf-8", "replace").splitlines()
+                self._dl = parse(data, names=self._client_names(), upstream_names=self._upstream_names())
+                self._dl_key = key
+            return self._dl[:limit]
+        except OSError:
+            return []
+
+    async def connections(self) -> AsyncIterator[list[Connection]]:
+        while True:
+            yield []
+            await asyncio.sleep(2)
+
+    @property
+    def _zdir(self) -> Path:
+        return Path(self.s.zapret_dir)
+
+    def _zapret_installed(self) -> bool:
+        return (self._zdir / "binaries" / "my" / "nfqws2").exists() or (self._zdir / "nfq2" / "nfqws2").exists()
+
+    async def apply(self, files: dict[str, str]) -> dict:
+        if not self._zapret_installed():
+            return {"written": [], "reloaded": [], "note": "zapret2 не установлен: правила сохранены в панели, но не применены"}
+        written = write_lists(str(self._zdir / "ipset"), load_catalog(), files)
+        rc, out = await _run("sudo", "-n", "systemctl", "reload", "zapret2.service", timeout=15)
+        # reload не нужен, если служба остановлена (выключена кнопкой): списки применятся при её запуске
+        return {"written": written, "reloaded": ["zapret2"] if rc == 0 else [],
+                "note": "" if rc == 0 else "списки записаны; служба zapret2 сейчас не запущена"}
+
+    def _profile_info(self) -> list[dict]:
+        try:
+            return [{"name": s["id"], "args": s["args"], "hits": 0, "title": s.get("title", "")} for s in load_catalog()]
+        except (OSError, ValueError):
+            return []
+
+    async def zapret_info(self) -> dict:
+        inst = self._zapret_installed()
+        ver = running = None
+        if inst:
+            exe = self._zdir / "binaries" / "my" / "nfqws2"
+            rc, out = await _run(str(exe), "--version", timeout=5)
+            ver = out.splitlines()[0].strip() if rc == 0 and out else None
+            rc, _ = await _run("systemctl", "is-active", "zapret2.service")
+            running = rc == 0
+        return {"installed": inst, "version": ver, "latest": None, "update_available": False, "running": bool(running),
+                "since": None, "checked": None, "updated": None, "nfqws_queue": 200, "profiles": self._profile_info()}
+
+    async def zapret_check(self) -> dict:
+        raise NotAvailable("zapret2 обновляется вместе с панелью (раздел «Настройки → Обновление»)")
+
+    async def zapret_update(self) -> dict:
+        raise NotAvailable("zapret2 обновляется вместе с панелью (раздел «Настройки → Обновление»)")
+
+    async def zapret_restart(self) -> dict:
+        if not self._zapret_installed():
+            raise NotAvailable("zapret2 не установлен")
+        rc, out = await _run("sudo", "-n", "systemctl", "restart", "zapret2.service", timeout=40)
+        if rc != 0:
+            raise RuntimeError(out.strip()[-200:])
+        return await self.zapret_info()

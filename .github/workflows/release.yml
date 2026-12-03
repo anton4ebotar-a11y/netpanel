@@ -1,0 +1,40 @@
+# Автоматический релиз: git tag v0.5.1 && git push --tags
+# Нужен секрет репозитория RELEASE_KEY (содержимое файла release.key) — Settings → Secrets and variables → Actions.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "20", cache: npm, cache-dependency-path: app/package-lock.json }
+      - name: Версия в VERSION должна совпадать с тегом
+        run: |
+          [ "v$(cat VERSION | tr -d '[:space:]')" = "${GITHUB_REF_NAME}" ] || { echo "::error::VERSION=$(cat VERSION), тег=${GITHUB_REF_NAME}"; exit 1; }
+      - name: Тесты
+        run: |
+          pip install -r backend/requirements.txt pytest
+          cd backend && python -m pytest -q
+      - run: cd app && npm ci
+      - name: Сборка и подпись
+        env:
+          RELEASE_KEY: ${{ secrets.RELEASE_KEY }}
+        run: |
+          [ -n "$RELEASE_KEY" ] || { echo "::error::Нет секрета RELEASE_KEY"; exit 1; }
+          umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.key"
+          NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")
+          [ -n "$NOTES" ] || NOTES="Версия ${GITHUB_REF_NAME#v}"
+          python tools/release.py --repo "$GITHUB_REPOSITORY" --key "$RUNNER_TEMP/release.key" --notes "$NOTES"
+          rm -f "$RUNNER_TEMP/release.key"
+      - name: Публикация релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/netpanel-*.tar.gz dist/latest.json --title "$GITHUB_REF_NAME" --notes "$(python -c "import json;print(json.load(open('dist/latest.json'))['notes'])")"

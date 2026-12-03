@@ -1,0 +1,17 @@
+[Unit]
+Description=zapret2 (nfqws2) — обход DPI для NetPanel
+After=network-online.target nftables.service
+Wants=network-online.target
+PartOf=nftables.service
+
+[Service]
+Type=forking
+RemainAfterExit=yes
+ExecStart=/opt/zapret2/init.d/sysv/zapret2 start
+ExecStop=/opt/zapret2/init.d/sysv/zapret2 stop
+# списки доменов перечитываются без перезапуска
+ExecReload=/bin/sh -c 'pkill -HUP -x nfqws2 || true'
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target

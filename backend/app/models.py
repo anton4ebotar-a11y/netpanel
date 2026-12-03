@@ -1,0 +1,125 @@
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
+
+Mode = Literal["direct", "zapret", "vpn", "block"]
+
+
+class Probe(BaseModel):
+    ok: bool
+    ms: Optional[int] = None
+    method: str = "https"
+    at: float
+    kb: Optional[int] = None  # сколько КБ реально скачали при проверке
+    detail: str = ""
+
+
+class Route(BaseModel):
+    domain: str
+    mode: Mode = "direct"
+    target: Optional[str] = None  # zapret profile or vpn group
+    dns: Optional[str] = None  # имя DNS-сервера из настроек
+    source: Literal["auto", "manual"] = "auto"
+    note: str = ""
+    probe: Optional[Probe] = None
+    updated_at: float = 0
+
+
+class RouteIn(BaseModel):
+    mode: Mode
+    target: Optional[str] = None
+    dns: Optional[str] = None
+    note: str = Field(default="", max_length=200)
+
+
+class DnsIn(BaseModel):
+    dns: Optional[str] = None
+
+
+class Node(BaseModel):
+    name: str
+    protocol: str
+    server: str
+    group: str
+    alive: bool
+    latency_ms: Optional[int] = None
+    selected: bool = False
+
+
+class Connection(BaseModel):
+    id: str
+    host: str
+    rule: str
+    chain: str
+    up: int
+    down: int
+    started: float
+    client: str = ""
+
+
+class DnsQuery(BaseModel):
+    time: float
+    client: str  # IP
+    client_name: str = ""
+    domain: str
+    qtype: str = "A"
+    upstream: str
+    answer: str = ""
+    ms: int | None = None  # None: источник не измеряет задержку (журнал dnsmasq)
+    status: Literal["ok", "nxdomain", "servfail", "timeout", "blocked"] = "ok"
+    cached: bool = False
+
+
+class DnsUpstream(BaseModel):
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")
+    address: str = Field(min_length=1, max_length=200)  # 1.1.1.1 | tls://... | https://...
+    enabled: bool = True
+
+
+class DnsConfig(BaseModel):
+    upstreams: list[DnsUpstream]
+    # load_balance — по очереди, parallel — берём самый быстрый ответ, fastest_addr — самый быстрый IP
+    mode: Literal["load_balance", "parallel", "fastest_addr"] = "parallel"
+    bootstrap: list[str] = ["77.88.8.8", "1.1.1.1"]
+    cache_mb: int = Field(default=64, ge=0, le=1024)
+    block_ads: bool = False
+
+
+def default_dns() -> DnsConfig:
+    return DnsConfig(upstreams=[
+        DnsUpstream(name="provider", address="dhcp"),
+        DnsUpstream(name="doh-cloudflare", address="https://cloudflare-dns.com/dns-query"),
+        DnsUpstream(name="doh-quad9", address="https://dns.quad9.net/dns-query"),
+        DnsUpstream(name="dot-yandex", address="tls://common.dot.dns.yandex.net", enabled=False),
+    ])
+
+
+class Device(BaseModel):
+    mac: str
+    name: str
+    ip: str
+    kind: str = "pc"
+    online: bool = True
+    rx_bps: int = 0
+    tx_bps: int = 0
+    dns_queries: int = 0
+    policy: Literal["smart", "direct"] = "smart"
+
+
+class PolicyIn(BaseModel):
+    policy: Literal["smart", "direct"]
+
+
+class ServiceIn(BaseModel):
+    enabled: bool
+
+
+class ModeIn(BaseModel):
+    mode: Literal["smart", "direct"]
+    minutes: Optional[int] = Field(default=None, ge=1, le=720)
+
+
+class Event(BaseModel):
+    id: int
+    ts: float
+    kind: str
+    text: str

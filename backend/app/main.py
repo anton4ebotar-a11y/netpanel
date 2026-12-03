@@ -1,0 +1,495 @@
+import asyncio
+import contextlib
+import hmac
+import os
+import re
+import time
+from collections import Counter, defaultdict
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .adapters.base import Backend, NotAvailable
+from .adapters.mock import MockBackend
+from .adapters.real import RealBackend
+from .config import Settings, get_settings
+from .db import Store
+from .models import DnsConfig, DnsIn, ModeIn, PolicyIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .render import render_all
+from .updater import UpdateError, Updater
+from .version import read_version
+
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$|^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$")
+MODES_RU = {"smart": "умный", "direct": "чистая сеть (без обхода)"}
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    s = settings or get_settings()
+    store = Store(s.db_path)
+    backend: Backend = MockBackend() if s.mode == "mock" else RealBackend(s)
+
+    if s.mode == "mock" and store.count() == 0:
+        seed(store)
+
+    def dns_cfg() -> DnsConfig:
+        raw = store.get_setting("dns")
+        return DnsConfig(**raw) if raw else default_dns()
+
+    def current_mode() -> dict:
+        m = store.get_setting("mode", {"mode": "smart", "until": None})
+        if m["mode"] == "direct" and m.get("until") and time.time() > m["until"]:
+            m = {"mode": "smart", "until": None}
+            store.set_setting("mode", m)
+            store.add_event("mode", "Автовозврат в умный режим")
+        return m
+
+    backend.set_dns(dns_cfg())
+    updater = Updater(s)
+    version = read_version(s.release_root)
+    enforced: dict = {"on": None, "result": None}
+    enforce_lock = asyncio.Lock()
+
+    async def enforce():
+        """Привести службы обхода в соответствие с режимом (вкл/выкл обхода)."""
+        async with enforce_lock:
+            want = current_mode()["mode"] != "direct"
+            if enforced["on"] == want:
+                return
+            try:
+                enforced["result"] = await backend.set_bypass(want)
+            except Exception as e:  # noqa: BLE001 — не роняем панель из-за службы
+                enforced["result"] = {"enabled": want, "error": str(e)}
+                store.add_event("mode", f"Ошибка переключения обхода: {e}")
+            enforced["on"] = want
+
+    async def watcher():
+        while True:
+            with contextlib.suppress(Exception):
+                await enforce()
+            await asyncio.sleep(max(0.05, s.watch_interval))
+
+    async def update_checker():
+        while updater.configured:
+            with contextlib.suppress(Exception):
+                r = await updater.check()
+                if r["available"]:
+                    store.add_event("update", f"Доступна версия {r['latest']}")
+            await asyncio.sleep(max(60, s.update_check_hours * 3600))
+
+    async def healthy_later():
+        await asyncio.sleep(30 if s.self_restart else 0.2)
+        updater.confirm_healthy()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        tasks = [asyncio.create_task(f()) for f in (watcher, update_checker, healthy_later)]
+        try:
+            yield
+        finally:
+            for t in tasks:
+                t.cancel()
+
+    def auth(authorization: str = Header(default="")):
+        tok = authorization.removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(tok, s.token):
+            raise HTTPException(401, "bad token")
+
+    app = FastAPI(title="NetPanel API", version=version, lifespan=lifespan)
+    # приложение (Tauri) ходит с другого origin; защита — токен, а не CORS
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+    app.state.store, app.state.backend, app.state.settings, app.state.updater = store, backend, s, updater
+
+    @app.exception_handler(NotAvailable)
+    async def _na(_req, exc):
+        return JSONResponse({"detail": str(exc) or "not available"}, status_code=501)
+
+    @app.exception_handler(UpdateError)
+    async def _ue(_req, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+    A = [Depends(auth)]
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "mode": s.mode, "version": version}
+
+    @app.get("/api/options", dependencies=A)
+    def options():
+        return {"zapret_profiles": backend.zapret_profiles, "vpn_groups": backend.vpn_groups,
+                "dns_upstreams": [u.name for u in dns_cfg().upstreams if u.enabled], "modes": ["direct", "zapret", "vpn", "block"]}
+
+    # ---- режим «чистая сеть» ----
+    @app.get("/api/mode", dependencies=A)
+    def get_mode():
+        m = current_mode()
+        return {**m, "remaining_s": max(0, int(m["until"] - time.time())) if m.get("until") else None,
+                "bypass_on": m["mode"] != "direct", "applied": enforced["on"], "bypass": enforced["result"]}
+
+    @app.put("/api/mode", dependencies=A)
+    async def put_mode(body: ModeIn):
+        until = time.time() + body.minutes * 60 if body.mode == "direct" and body.minutes else None
+        store.set_setting("mode", {"mode": body.mode, "until": until})
+        store.add_event("mode", f"Режим: {MODES_RU[body.mode]}" + (f" на {body.minutes} мин" if until else ""))
+        await enforce()
+        return get_mode()
+
+    # ---- раздельные службы ----
+    @app.get("/api/services", dependencies=A)
+    async def services():
+        return {"master_on": current_mode()["mode"] != "direct", "items": await backend.services()}
+
+    @app.put("/api/services/{sid}", dependencies=A)
+    async def put_service(sid: str, body: ServiceIn):
+        if sid not in ("zapret", "vpn"):
+            raise HTTPException(404, "нет такой службы")
+        master = current_mode()["mode"] != "direct"
+        try:
+            st = await backend.set_service(sid, body.enabled, master)
+        except RuntimeError as e:
+            raise HTTPException(500, str(e))
+        store.add_event("service", f"{st['title']}: {'включена' if body.enabled else 'выключена'}")
+        return st
+
+    # ---- обновление программы ----
+    @app.get("/api/update/status", dependencies=A)
+    def update_status():
+        return updater.status()
+
+    @app.post("/api/update/check", dependencies=A)
+    async def update_check():
+        return await updater.check()
+
+    @app.post("/api/update/apply", dependencies=A)
+    async def update_apply():
+        r = await updater.apply()
+        store.add_event("update", f"Установлена версия {r['version']}, перезапуск")
+        return r
+
+    @app.post("/api/update/rollback", dependencies=A)
+    async def update_rollback():
+        r = await updater.rollback()
+        store.add_event("update", f"Откат на версию {r['version']}")
+        return r
+
+    # ---- обзор / система ----
+    @app.get("/api/system", dependencies=A)
+    async def system():
+        return await backend.system()
+
+    @app.get("/api/overview", dependencies=A)
+    async def overview():
+        routes = store.list()
+        by_mode = {m: 0 for m in ("direct", "zapret", "vpn", "block")}
+        for r in routes:
+            by_mode[r.mode] += 1
+        nodes = await backend.nodes()
+        log = await backend.dns_log(500)
+        return {"routes_total": len(routes), "by_mode": by_mode, "manual": sum(r.source == "manual" for r in routes),
+                "nodes_alive": sum(n.alive for n in nodes), "nodes_total": len(nodes),
+                "dns_errors": sum(q.status in ("servfail", "timeout", "nxdomain") for q in log),
+                "dns_total": len(log), "mode": get_mode()}
+
+    # ---- домены ----
+    @app.get("/api/routes", dependencies=A)
+    def routes(q: str = "", mode: str | None = None):
+        return store.list(q, mode)
+
+    @app.put("/api/routes/{domain}", dependencies=A)
+    def put_route(domain: str, body: RouteIn):
+        domain = domain.lower().strip()
+        if not DOMAIN_RE.match(domain):
+            raise HTTPException(422, "bad domain")
+        if body.mode == "zapret" and body.target not in backend.zapret_profiles:
+            raise HTTPException(422, "unknown zapret profile")
+        if body.mode == "vpn" and body.target not in backend.vpn_groups:
+            raise HTTPException(422, "unknown vpn group")
+        if body.dns and body.dns not in [u.name for u in dns_cfg().upstreams]:
+            raise HTTPException(422, "unknown dns upstream")
+        old = store.get(domain)
+        target = body.target if body.mode in ("zapret", "vpn") else None
+        r = store.upsert(Route(domain=domain, mode=body.mode, target=target, dns=body.dns,
+                               source="manual", note=body.note, probe=old.probe if old else None))
+        store.add_event("route", f"{domain} → {body.mode}{':' + target if target else ''}")
+        return r
+
+    @app.put("/api/routes/{domain}/dns", dependencies=A)
+    def put_route_dns(domain: str, body: DnsIn):
+        """Быстрая смена DNS у домена (из раздела DNS). Если правила нет — создаётся direct."""
+        domain = domain.lower().strip()
+        if not DOMAIN_RE.match(domain):
+            raise HTTPException(422, "bad domain")
+        if body.dns and body.dns not in [u.name for u in dns_cfg().upstreams]:
+            raise HTTPException(422, "unknown dns upstream")
+        r = store.get(domain) or Route(domain=domain, mode="direct")
+        r.dns, r.source = body.dns, "manual"
+        store.upsert(r)
+        store.add_event("dns", f"{domain}: DNS → {body.dns or 'по умолчанию'}")
+        return r
+
+    @app.delete("/api/routes/{domain}", dependencies=A)
+    def del_route(domain: str):
+        if not store.delete(domain.lower()):
+            raise HTTPException(404, "not found")
+        store.add_event("route", f"{domain}: правило удалено")
+        return {"ok": True}
+
+    @app.post("/api/routes/{domain}/probe", dependencies=A)
+    async def probe(domain: str):
+        r = store.get(domain.lower())
+        if not r:
+            raise HTTPException(404, "not found")
+        r.probe = await backend.probe(r.domain)
+        return store.upsert(r)
+
+    # ---- узлы ----
+    @app.get("/api/nodes", dependencies=A)
+    async def nodes():
+        return await backend.nodes()
+
+    @app.post("/api/nodes/{group}/{name}/select", dependencies=A)
+    async def select(group: str, name: str):
+        if not await backend.select_node(group, name):
+            raise HTTPException(404, "unknown group")
+        store.add_event("node", f"Группа {group}: активен {name}")
+        return {"ok": True}
+
+    # ---- DNS ----
+    @app.get("/api/dns/config", dependencies=A)
+    def get_dns_config():
+        return dns_cfg()
+
+    @app.put("/api/dns/config", dependencies=A)
+    def put_dns_config(cfg: DnsConfig):
+        names = [u.name for u in cfg.upstreams]
+        if len(set(names)) != len(names):
+            raise HTTPException(422, "duplicate upstream name")
+        if not any(u.enabled for u in cfg.upstreams):
+            raise HTTPException(422, "need at least one enabled upstream")
+        for old in dns_cfg().upstreams:
+            if old.name not in names:
+                store.clear_dns(old.name)
+        for u in cfg.upstreams:
+            if not u.enabled:
+                pass  # привязки доменов сохраняем: при рендере такие домены идут через общие
+        store.set_setting("dns", cfg.model_dump())
+        backend.set_dns(cfg)
+        store.add_event("dns", f"DNS: серверов {sum(u.enabled for u in cfg.upstreams)}, режим {cfg.mode}")
+        return cfg
+
+    @app.post("/api/dns/test", dependencies=A)
+    async def dns_test():
+        return await backend.dns_test(dns_cfg())
+
+    @app.get("/api/dns/queries", dependencies=A)
+    async def dns_queries(limit: int = Query(100, le=1000), status: str = "", client: str = "", q: str = "", errors: bool = False):
+        log = await backend.dns_log(3000)
+        res = []
+        for x in log:
+            if errors and x.status in ("ok", "blocked"):
+                continue
+            if status and x.status != status:
+                continue
+            if client and client not in (x.client, x.client_name):
+                continue
+            if q and q.lower() not in x.domain:
+                continue
+            res.append(x)
+            if len(res) >= limit:
+                break
+        return res
+
+    @app.get("/api/dns/stats", dependencies=A)
+    async def dns_stats():
+        log = await backend.dns_log(3000)
+        per: dict[str, list] = defaultdict(list)
+        err = Counter()
+        for x in log:
+            per[x.upstream].append(x)
+            if x.status in ("servfail", "timeout", "nxdomain"):
+                err[x.upstream] += 1
+        upstreams = []
+        for name, items in per.items():
+            real = [i.ms for i in items if i.status == "ok" and not i.cached and i.ms is not None]
+            upstreams.append({"name": name, "queries": len(items), "errors": err[name],
+                              "avg_ms": round(sum(real) / len(real)) if real else None})
+        total = len(log)
+        by_status = Counter(x.status for x in log)
+        dom_err = Counter(x.domain for x in log if x.status in ("servfail", "timeout", "nxdomain"))
+        return {"total": total, "by_status": dict(by_status), "cached": sum(x.cached for x in log),
+                "upstreams": sorted(upstreams, key=lambda u: -u["queries"]),
+                "top_clients": [{"client": k, "queries": v} for k, v in Counter(x.client_name or x.client for x in log).most_common(5)],
+                "top_errors": [{"domain": k, "count": v} for k, v in dom_err.most_common(5)],
+                "note": await backend.dns_log_status()}
+
+    # ---- zapret ----
+    @app.get("/api/zapret", dependencies=A)
+    async def zapret():
+        info = await backend.zapret_info()
+        cnt = Counter(r.target for r in store.list() if r.mode == "zapret")
+        for p in info["profiles"]:
+            p["domains"] = cnt.get(p["name"], 0)
+        return info
+
+    @app.post("/api/zapret/check", dependencies=A)
+    async def zapret_check():
+        r = await backend.zapret_check()
+        store.add_event("zapret", "Проверка обновлений: " + (f"доступна {r['latest']}" if r["update_available"] else "актуальная версия"))
+        return r
+
+    @app.post("/api/zapret/update", dependencies=A)
+    async def zapret_update():
+        r = await backend.zapret_update()
+        store.add_event("zapret", f"Обновлён до {r['version']}")
+        return r
+
+    @app.post("/api/zapret/restart", dependencies=A)
+    async def zapret_restart():
+        r = await backend.zapret_restart()
+        store.add_event("zapret", "Перезапуск службы")
+        return r
+
+    # ---- устройства ----
+    @app.get("/api/devices", dependencies=A)
+    async def devices():
+        pol = store.policies()
+        out = await backend.devices()
+        for d in out:
+            d.policy = pol.get(d.mac, "smart")
+        return out
+
+    @app.put("/api/devices/{mac}/policy", dependencies=A)
+    async def device_policy(mac: str, body: PolicyIn):
+        mac = mac.lower()
+        dev = next((d for d in await backend.devices() if d.mac == mac), None)
+        if not dev:
+            raise HTTPException(404, "unknown device")
+        store.set_policy(mac, body.policy)
+        store.add_event("device", f"{dev.name}: {'без обхода' if body.policy == 'direct' else 'умный режим'}")
+        return {"ok": True, "policy": body.policy}
+
+    # ---- события ----
+    @app.get("/api/events", dependencies=A)
+    def events(limit: int = Query(100, le=500), kind: str | None = None):
+        return store.events(limit, kind)
+
+    # ---- применить ----
+    async def do_apply(quiet: bool = False):
+        pol = store.policies()
+        direct = [d.ip for d in await backend.devices() if pol.get(d.mac) == "direct"]
+        files = render_all(store.list(), dns_cfg(), direct, current_mode()["mode"])
+        for rel, content in files.items():
+            path = os.path.join(s.out_dir, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(content)
+        res = await backend.apply(files)
+        if not quiet:
+            store.add_event("apply", f"Применено: {len(files)} файлов")
+        return res
+
+    @app.post("/api/apply", dependencies=A)
+    async def apply():
+        return await do_apply()
+
+    # ---- автоподбор стратегии zapret ----
+    tune_lock = asyncio.Lock()
+
+    @app.post("/api/routes/{domain}/autotune", dependencies=A)
+    async def autotune(domain: str):
+        """Находит стратегию, при которой сайт реально открывается (включая проверку 32 КБ).
+        Сначала без обхода, затем стратегии по очереди; сначала те, что чаще срабатывали."""
+        domain = domain.lower().strip()
+        if not DOMAIN_RE.match(domain):
+            raise HTTPException(422, "bad domain")
+        profiles = list(backend.zapret_profiles)
+        if not profiles:
+            raise NotAvailable("Нет доступных стратегий zapret")
+        if tune_lock.locked():
+            raise HTTPException(409, "Подбор уже идёт, дождитесь окончания")
+        async with tune_lock:
+            orig = store.get(domain)
+            scores = store.get_setting("zapret_scores", {})
+            order = sorted(profiles, key=lambda p: (-scores.get(p, 0), profiles.index(p)))
+            trace: list[dict] = []
+
+            async def attempt(mode: str, target: str | None):
+                store.upsert(Route(domain=domain, mode=mode, target=target, dns=orig.dns if orig else None,
+                                   source=orig.source if orig else "manual", note=orig.note if orig else ""))
+                await do_apply(quiet=True)
+                await asyncio.sleep(s.tune_settle)
+                pr = await backend.probe(domain)
+                trace.append({"strategy": target or "direct", "ok": pr.ok, "ms": pr.ms, "kb": pr.kb, "detail": pr.detail})
+                return pr
+
+            async def finish(mode: str, target: str | None, pr, text: str):
+                r = store.get(domain)
+                r.probe = pr
+                store.upsert(r)
+                store.add_event("zapret", f"{domain}: {text}")
+                return {"ok": True, "mode": mode, "strategy": target, "trace": trace, "message": text}
+
+            pr = await attempt("direct", None)
+            if pr.ok:
+                return await finish("direct", None, pr, "открывается и без обхода — оставлен напрямую")
+            for p in order:
+                pr = await attempt("zapret", p)
+                if pr.ok:
+                    scores[p] = scores.get(p, 0) + 1
+                    store.set_setting("zapret_scores", scores)
+                    return await finish("zapret", p, pr, f"подобрана стратегия {p}")
+            # ничего не помогло: возвращаем всё как было
+            if orig:
+                store.upsert(orig)
+            else:
+                store.delete(domain)
+            await do_apply(quiet=True)
+            store.add_event("zapret", f"{domain}: ни одна стратегия не помогла")
+            return {"ok": False, "mode": orig.mode if orig else None, "strategy": None, "trace": trace,
+                    "message": "Ни одна стратегия zapret не помогла. Для этого сайта нужен VPN."}
+
+    @app.websocket("/api/connections")
+    async def ws_conns(ws: WebSocket, token: str = ""):
+        if not hmac.compare_digest(token, s.token):
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        try:
+            async for batch in backend.connections():
+                await ws.send_json([c.model_dump() for c in batch])
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
+    web = s.web_dir or os.path.join(s.release_root, "web")
+    if os.path.isfile(os.path.join(web, "index.html")):
+        app.mount("/", StaticFiles(directory=web, html=True), name="web")  # интерфейс обновляется вместе с сервером
+
+    return app
+
+
+def seed(store: Store):
+    now = time.time()
+    rows = [
+        ("youtube.com", "zapret", "yt-split", None, "auto", True, 120),
+        ("googlevideo.com", "zapret", "yt-split", None, "auto", True, 95),
+        ("discord.com", "zapret", "tls-fake", "doh-cloudflare", "auto", True, 210),
+        ("telegram.org", "vpn", "finland", None, "auto", True, 160),
+        ("openai.com", "vpn", "finland", "doh-quad9", "manual", True, 180),
+        ("rutracker.org", "vpn", "auto", None, "auto", False, None),
+        ("ya.ru", "direct", None, "provider", "auto", True, 14),
+        ("vk.com", "direct", None, None, "auto", True, 22),
+        ("github.com", "direct", None, None, "manual", True, 70),
+    ]
+    for d, m, t, dns, src, ok, ms in rows:
+        store.upsert(Route(domain=d, mode=m, target=t, dns=dns, source=src, probe=Probe(ok=ok, ms=ms, at=now)))
+    store.add_event("system", "Панель запущена (тестовый режим)")
+
+
+app = None
+
+
+def get_app():
+    global app
+    if app is None:
+        app = create_app()
+    return app

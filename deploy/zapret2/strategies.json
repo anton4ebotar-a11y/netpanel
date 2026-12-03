@@ -1,0 +1,16 @@
+[
+  {"id": "s1", "title": "Универсальная (fake + multidisorder)",
+   "args": "--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld"},
+  {"id": "s2", "title": "fake + multisplit",
+   "args": "--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=1,midsld"},
+  {"id": "s3", "title": "fake (autottl) + multidisorder",
+   "args": "--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multidisorder:pos=1,midsld"},
+  {"id": "s4", "title": "fakedsplit",
+   "args": "--payload=tls_client_hello --lua-desync=fakedsplit:pos=1,midsld:tcp_md5"},
+  {"id": "s5", "title": "multisplit + seqovl",
+   "args": "--payload=tls_client_hello --lua-desync=multisplit:pos=midsld:seqovl=1"},
+  {"id": "s6", "title": "hostfakesplit",
+   "args": "--payload=tls_client_hello --lua-desync=hostfakesplit:tcp_md5"},
+  {"id": "s7", "title": "малое окно + multisplit (для TLS 1.2)",
+   "args": "--payload=tls_client_hello --lua-desync=wssize:wsize=1:scale=6 --lua-desync=multisplit:pos=1,midsld"}
+]

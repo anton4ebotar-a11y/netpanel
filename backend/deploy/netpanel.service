@@ -1,0 +1,16 @@
+[Unit]
+Description=NetPanel API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=netpanel
+WorkingDirectory=/opt/netpanel/backend
+EnvironmentFile=/etc/netpanel.env
+ExecStart=/opt/netpanel/backend/.venv/bin/python run.py
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

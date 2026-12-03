@@ -1,0 +1,33 @@
+#!/bin/sh
+# Права панели на управление службами обхода + команда netctl. Идемпотентно. Запуск: sudo sh setup-services.sh
+set -eu
+[ "$(id -u)" = 0 ] || { echo "Запустите через sudo"; exit 1; }
+HERE=$(cd "$(dirname "$0")" && pwd)
+SC=$(command -v systemctl)
+install -m 755 -o root -g root "$HERE/netctl" /usr/local/bin/netctl
+# счётчики трафика по устройствам
+NFT=$(command -v nft || echo /usr/sbin/nft)
+mkdir -p /usr/local/lib/netpanel
+install -m 644 "$HERE/netpanel-acct.nft" /usr/local/lib/netpanel/acct.nft
+install -m 644 "$HERE/netpanel-acct.service" /etc/systemd/system/netpanel-acct.service
+systemctl daemon-reload
+systemctl enable netpanel-acct.service >/dev/null 2>&1
+systemctl restart netpanel-acct.service || echo "!! счётчики трафика не запустились (journalctl -u netpanel-acct)"
+if "$NFT" list ruleset 2>/dev/null | grep -q flowtable; then
+  echo "!! в вашем nftables включён flowtable: ускоренные соединения не видны в счётчиках, скорость устройств может занижаться"
+fi
+TMP=$(mktemp)
+{
+  echo "# NetPanel: только управление службами обхода и чтение счётчиков, ничего больше"
+  echo "netpanel ALL=(root) NOPASSWD: $NFT -j list table inet netpanel_acct"
+  for u in zapret2 sing-box; do
+    echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
+  done
+} > "$TMP"
+if visudo -cf "$TMP" >/dev/null; then
+  install -m 440 -o root -g root "$TMP" /etc/sudoers.d/netpanel
+  echo "Готово: команда netctl и права панели установлены."
+else
+  echo "!! sudoers не прошёл проверку, не применяю"; rm -f "$TMP"; exit 1
+fi
+rm -f "$TMP"

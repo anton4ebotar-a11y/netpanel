@@ -1,0 +1,13 @@
+[Unit]
+Description=NetPanel: счётчики трафика по устройствам
+After=nftables.service network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/nft delete table inet netpanel_acct
+ExecStart=/usr/sbin/nft -f /usr/local/lib/netpanel/acct.nft
+ExecStop=-/usr/sbin/nft delete table inet netpanel_acct
+
+[Install]
+WantedBy=multi-user.target

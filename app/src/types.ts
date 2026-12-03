@@ -1,0 +1,63 @@
+export type Mode = "direct" | "zapret" | "vpn" | "block";
+export interface Probe { ok: boolean; ms: number | null; method: string; at: number; kb?: number | null; detail?: string }
+export interface Service { id: "zapret" | "vpn"; title: string; unit: string; installed: boolean; enabled: boolean; active: boolean }
+export interface ServicesState { master_on: boolean; items: Service[] }
+export interface Route {
+  domain: string; mode: Mode; target: string | null; dns: string | null;
+  source: "auto" | "manual"; note: string; probe: Probe | null; updated_at: number;
+}
+export interface Node { name: string; protocol: string; server: string; group: string; alive: boolean; latency_ms: number | null; selected: boolean }
+export interface Conn { id: string; host: string; rule: string; chain: string; up: number; down: number; started: number; client: string }
+export interface Options { zapret_profiles: string[]; vpn_groups: string[]; dns_upstreams: string[]; modes: Mode[] }
+
+export interface System {
+  uptime_s: number;
+  wan: { up: boolean; proto: string; ip: string; mtu: number; link_mbps: number };
+  rx_bps: number; tx_bps: number;
+  cpu: { total: number; cores: number[]; load: number[] };
+  ram: { used: number; total: number }; disk: { used: number; total: number };
+  temp_c: number | null;
+  history: { t: number[]; rx: number[]; tx: number[]; cpu: number[]; ram: number[]; temp: number[] };
+}
+export interface BypassResult { enabled: boolean; services?: Record<string, string>; error?: string; mock?: boolean }
+export interface ModeState {
+  mode: "smart" | "direct"; until: number | null; remaining_s: number | null;
+  bypass_on: boolean; applied: boolean | null; bypass: BypassResult | null;
+}
+export interface UpdateStatus {
+  current: string; previous: string | null; configured: boolean; reason: string | null; signed: boolean; pending: boolean;
+  last: UpdateCheck | null;
+}
+export interface UpdateCheck { current: string; latest: string; available: boolean; notes: string; signed: boolean }
+export interface Overview {
+  routes_total: number; by_mode: Record<Mode, number>; manual: number; nodes_alive: number; nodes_total: number;
+  dns_errors: number; dns_total: number; mode: ModeState;
+}
+
+export interface DnsUpstream { name: string; address: string; enabled: boolean }
+export type DnsMode = "load_balance" | "parallel" | "fastest_addr";
+export interface DnsConfig { upstreams: DnsUpstream[]; mode: DnsMode; bootstrap: string[]; cache_mb: number; block_ads: boolean }
+export type DnsStatus = "ok" | "nxdomain" | "servfail" | "timeout" | "blocked";
+export interface DnsQuery {
+  time: number; client: string; client_name: string; domain: string; qtype: string; upstream: string;
+  answer: string; ms: number | null; status: DnsStatus; cached: boolean;
+}
+export interface DnsStats {
+  total: number; by_status: Record<string, number>; cached: number;
+  upstreams: { name: string; queries: number; errors: number; avg_ms: number | null }[];
+  top_clients: { client: string; queries: number }[]; top_errors: { domain: string; count: number }[]; note?: string | null;
+}
+export interface DnsTest { name: string; ok: boolean; ms: number | null }
+
+export interface Zapret {
+  installed: boolean; version: string | null; latest: string | null; update_available: boolean; running: boolean;
+  since: number | null; checked: number | null; updated: number | null; nfqws_queue: number | null;
+  profiles: { name: string; args: string; hits: number; domains: number }[];
+}
+export interface Device {
+  mac: string; name: string; ip: string; kind: string; online: boolean; rx_bps: number; tx_bps: number;
+  dns_queries: number; policy: "smart" | "direct";
+}
+export interface EventT { id: number; ts: number; kind: string; text: string }
+
+export interface AutotuneResult { ok: boolean; mode: Mode | null; strategy: string | null; message: string; trace: { strategy: string; ok: boolean; ms: number | null; kb: number | null; detail: string }[] }

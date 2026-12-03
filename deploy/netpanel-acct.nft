@@ -1,0 +1,10 @@
+# Счётчики трафика по устройствам для панели (только считает, ничего не блокирует)
+table inet netpanel_acct {
+  set up   { type ipv4_addr; flags dynamic; size 1024; counter; }
+  set down { type ipv4_addr; flags dynamic; size 1024; counter; }
+  chain forward {
+    type filter hook forward priority -150; policy accept;
+    ip saddr 192.168.0.0/16 ip daddr != 192.168.0.0/16 add @up   { ip saddr }
+    ip daddr 192.168.0.0/16 ip saddr != 192.168.0.0/16 add @down { ip daddr }
+  }
+}
