@@ -92,6 +92,8 @@ export class Api {
   zapretRestart = () => this.post<Zapret>("/api/zapret/restart");
 
   devices = () => this.req<Device[]>("/api/devices");
+  setName = (mac: string, name: string) =>
+    this.req(`/api/devices/${encodeURIComponent(mac)}/name`, { method: "PUT", body: JSON.stringify({ name }) });
   setPolicy = (mac: string, policy: "smart" | "direct") =>
     this.req(`/api/devices/${encodeURIComponent(mac)}/policy`, { method: "PUT", body: JSON.stringify({ policy }) });
   events = (limit = 100, kind = "") => this.req<EventT[]>(`/api/events?limit=${limit}${kind ? `&kind=${kind}` : ""}`);

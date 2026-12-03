@@ -16,7 +16,7 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, PolicyIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, PolicyIn, Probe, Route, RouteIn, ServiceIn, default_dns
 from .render import render_all
 from .updater import UpdateError, Updater
 from .version import read_version
@@ -354,9 +354,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def devices():
         pol = store.policies()
         out = await backend.devices()
+        names = store.get_setting("device_names", {})
         for d in out:
             d.policy = pol.get(d.mac, "smart")
+            d.auto_name = d.name
+            if names.get(d.mac):
+                d.name, d.renamed = names[d.mac], True
         return out
+
+    @app.put("/api/devices/{mac}/name", dependencies=A)
+    async def device_name(mac: str, body: NameIn):
+        mac = mac.lower()
+        names = store.get_setting("device_names", {})
+        name = " ".join(body.name.split())
+        if name:
+            names[mac] = name
+        else:
+            names.pop(mac, None)
+        store.set_setting("device_names", names)
+        return {"ok": True, "name": name}
 
     @app.put("/api/devices/{mac}/policy", dependencies=A)
     async def device_policy(mac: str, body: PolicyIn):

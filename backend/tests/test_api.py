@@ -137,3 +137,15 @@ def test_mode_autorevert(client):
     st = client.app.state.store
     st.set_setting("mode", {"mode": "direct", "until": time.time() - 1})
     assert client.get("/api/mode", headers=H).json()["mode"] == "smart"
+
+
+def test_device_rename(client):
+    devs = client.get("/api/devices", headers=H).json()
+    mac = devs[0]["mac"]
+    r = client.put(f"/api/devices/{mac}/name", headers=H, json={"name": "  Мой   ноутбук "})
+    assert r.json()["name"] == "Мой ноутбук"
+    d = next(x for x in client.get("/api/devices", headers=H).json() if x["mac"] == mac)
+    assert d["name"] == "Мой ноутбук" and d["renamed"] and d["auto_name"] == devs[0]["name"]
+    client.put(f"/api/devices/{mac}/name", headers=H, json={"name": ""})
+    d = next(x for x in client.get("/api/devices", headers=H).json() if x["mac"] == mac)
+    assert not d["renamed"] and d["name"] == devs[0]["name"]

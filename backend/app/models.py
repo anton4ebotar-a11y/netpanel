@@ -103,6 +103,12 @@ class Device(BaseModel):
     tx_bps: int = 0
     dns_queries: int = 0
     policy: Literal["smart", "direct"] = "smart"
+    auto_name: str = ""  # имя до переименования (из DHCP)
+    renamed: bool = False
+
+
+class NameIn(BaseModel):
+    name: str = Field("", max_length=40)  # пустое имя = вернуть автоматическое
 
 
 class PolicyIn(BaseModel):

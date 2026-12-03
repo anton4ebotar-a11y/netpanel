@@ -13,7 +13,7 @@ export interface Options { zapret_profiles: string[]; vpn_groups: string[]; dns_
 export interface System {
   uptime_s: number;
   wan: { up: boolean; proto: string; ip: string; mtu: number; link_mbps: number };
-  rx_bps: number; tx_bps: number;
+  rx_bps: number; tx_bps: number; auto_name?: string; renamed?: boolean;
   cpu: { total: number; cores: number[]; load: number[] };
   ram: { used: number; total: number }; disk: { used: number; total: number };
   temp_c: number | null;
@@ -56,7 +56,7 @@ export interface Zapret {
 }
 export interface Device {
   mac: string; name: string; ip: string; kind: string; online: boolean; rx_bps: number; tx_bps: number;
-  dns_queries: number; policy: "smart" | "direct";
+  dns_queries: number; policy: "smart" | "direct"; auto_name?: string; renamed?: boolean;
 }
 export interface EventT { id: number; ts: number; kind: string; text: string }
 
