@@ -5,6 +5,9 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SC=$(command -v systemctl)
 install -m 755 -o root -g root "$HERE/netctl" /usr/local/bin/netctl
+# байты по соединениям в conntrack (вкладка «Соединения»)
+echo "net.netfilter.nf_conntrack_acct=1" > /etc/sysctl.d/90-netpanel.conf
+sysctl -q -p /etc/sysctl.d/90-netpanel.conf 2>/dev/null || true
 # счётчики трафика по устройствам
 NFT=$(command -v nft || echo /usr/sbin/nft)
 mkdir -p /usr/local/lib/netpanel
@@ -19,7 +22,7 @@ fi
 TMP=$(mktemp)
 {
   echo "# NetPanel: только управление службами обхода и чтение счётчиков, ничего больше"
-  echo "netpanel ALL=(root) NOPASSWD: $NFT -j list table inet netpanel_acct"
+  echo "netpanel ALL=(root) NOPASSWD: $NFT -j list table inet netpanel_acct, /usr/bin/cat /proc/net/nf_conntrack"
   for u in zapret2 sing-box; do
     echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
   done

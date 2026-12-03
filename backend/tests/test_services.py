@@ -127,3 +127,15 @@ def test_device_traffic_rates_from_nft(tmp_path, monkeypatch):
     r = asyncio.run(be._traffic())
     rx, tx = r["192.168.50.10"]
     assert 900_000 < rx <= 1_000_000 and 180_000 < tx <= 200_000  # бит/с, dt чуть больше 2 с
+
+
+def test_conntrack_parse():
+    from app.conntrack import parse
+    txt = (
+        "ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.50.10 dst=142.250.1.1 sport=50000 dport=443 packets=10 bytes=1500 "
+        "src=142.250.1.1 dst=95.1.2.3 sport=443 dport=50000 packets=20 bytes=30000 [ASSURED] mark=0 zone=0 use=2\n"
+        "ipv4     2 udp      17 20 src=192.168.50.10 dst=8.8.8.8 sport=5 dport=53 packets=1 bytes=70 src=8.8.8.8 dst=95.1.2.3 sport=53 dport=5 packets=1 bytes=90 mark=0 use=2\n"
+        "ipv4     2 tcp      6 100 TIME_WAIT src=192.168.50.10 dst=1.1.1.1 sport=1 dport=443 packets=1 bytes=1 src=1.1.1.1 dst=95.1.2.3 sport=443 dport=1 packets=1 bytes=1 use=2\n"
+        "ipv4     2 tcp      6 100 ESTABLISHED src=192.168.50.10 dst=192.168.60.10 sport=1 dport=80 packets=1 bytes=1 src=192.168.60.10 dst=192.168.50.10 sport=80 dport=1 packets=1 bytes=1 use=2\n")
+    r = parse(txt)
+    assert len(r) == 1 and r[0]["client"] == "192.168.50.10" and r[0]["up"] == 1500 and r[0]["down"] == 30000 and r[0]["dport"] == 443

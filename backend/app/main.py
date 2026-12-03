@@ -456,6 +456,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await ws.accept()
         try:
             async for batch in backend.connections():
+                routes = {r.domain: r for r in store.list()}
+                for c in batch:
+                    if c.rule:
+                        continue
+                    host = c.host.split(":")[0]
+                    parts = host.split(".")
+                    r = next((routes[".".join(parts[i:])] for i in range(len(parts)) if ".".join(parts[i:]) in routes), None)
+                    if r is None or r.mode == "direct":
+                        c.rule, c.chain = ("direct", "direct") if r is None else (f"direct ({r.domain})", "direct")
+                    elif r.mode == "zapret":
+                        c.rule, c.chain = f"zapret:{r.target} ({r.domain})", "zapret2"
+                    else:
+                        c.rule, c.chain = f"vpn:{r.target} ({r.domain})", "sing-box"
                 await ws.send_json([c.model_dump() for c in batch])
         except (WebSocketDisconnect, RuntimeError):
             pass

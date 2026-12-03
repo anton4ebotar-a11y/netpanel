@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import AsyncIterator
 
+from ..conntrack import parse as conntrack_parse
 from ..dnslog import parse
 from ..zapret2 import load_catalog, write_lists
 from ..probe import deep_probe
@@ -339,8 +340,28 @@ class RealBackend(Backend):
             return []
 
     async def connections(self) -> AsyncIterator[list[Connection]]:
+        first: dict[str, float] = {}
         while True:
-            yield []
+            rc, out = await _run("sudo", "-n", "cat", "/proc/net/nf_conntrack", timeout=5)
+            res: list[Connection] = []
+            if rc == 0:
+                now = time.time()
+                hosts: dict[str, str] = {}
+                for q in await self.dns_log(100000):  # новые первыми: самое свежее имя для IP
+                    for ip in q.answer.split(", "):
+                        hosts.setdefault(ip.strip(), q.domain)
+                names = self._client_names()
+                rows = conntrack_parse(out)
+                for c in rows:
+                    first.setdefault(c["id"], now)
+                    res.append(Connection(id=c["id"], host=hosts.get(c["dst"], c["dst"]) + ("" if c["dport"] in (443, 80) else f":{c['dport']}"),
+                                          rule="", chain="", up=c["up"], down=c["down"], started=first[c["id"]],
+                                          client=names.get(c["client"], c["client"])))
+                live = {c["id"] for c in rows}
+                for k in [k for k in first if k not in live]:
+                    del first[k]
+                res.sort(key=lambda c: -(c.up + c.down))
+            yield res[:300]
             await asyncio.sleep(2)
 
     @property
