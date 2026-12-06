@@ -45,7 +45,7 @@ export class Api {
     }
     return r.json();
   }
-  private post = <T,>(p: string) => this.req<T>(p, { method: "POST" });
+  private post = <T,>(p: string, body?: unknown) => this.req<T>(p, body === undefined ? { method: "POST" } : { method: "POST", body: JSON.stringify(body) });
   health = () => this.req<{ ok: boolean; mode: string; version: string }>("/api/health");
   options = () => this.req<Options>("/api/options");
   overview = () => this.req<Overview>("/api/overview");
