@@ -1,0 +1,17 @@
+[Unit]
+Description=sing-box (VPN для NetPanel)
+After=network-online.target netpanel-vpn-net.service
+Wants=network-online.target netpanel-vpn-net.service
+
+[Service]
+ExecStartPre=/usr/local/bin/sing-box check -c /var/lib/netpanel/singbox/config.json
+ExecStartPre=/usr/local/lib/netpanel/vpn-net.sh on
+ExecStart=/usr/local/bin/sing-box run -c /var/lib/netpanel/singbox/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+ExecStopPost=/usr/local/lib/netpanel/vpn-net.sh off
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

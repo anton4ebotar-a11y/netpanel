@@ -126,3 +126,19 @@ Workflow `.github/workflows/release.yml` проверит, что тег сов�
 
 `setup-services.sh` ставит службу `netpanel-acct` — nft-счётчики трафика (ничего не блокируют). Если в вашем nftables
 включён flowtable, ускоренные соединения в них не попадают.
+
+## VPN (sing-box) — версия 0.6
+
+Поддержано: **VLESS** (tcp, ws, grpc, httpupgrade, http; TLS и Reality), **WireGuard**, **HTTP(S)-прокси**, **SOCKS5**.
+Не поддержано: MTProto (sing-box его не умеет; это прокси только для Telegram) и VLESS xhttp/splithttp (нет в sing-box).
+
+Установка на мини-ПК (один раз, после обновления панели):
+
+    sudo sh /opt/netpanel/current/deploy/install-singbox.sh
+
+Дальше: «VPN-узлы» → вставить ссылку (или текст WireGuard .conf) → Добавить. В правилах доменов выбрать «VPN» и группу, нажать «Применить правила».
+
+Как это работает: dnsmasq кладёт IP доменов из VPN-правил в nft-набор `netpanel_vpn vpn4`; трафик к этим IP перехватывается (TPROXY) и уходит в sing-box,
+который по SNI выбирает группу и узел. Всё остальное идёт напрямую на полной скорости. Группа `auto` — самый быстрый узел (urltest), остальные группы — ручной выбор узла.
+`netctl vpn off` останавливает sing-box и снимает перехват: весь трафик идёт напрямую.
+Ограничения: приложения с собственным DoH (минуя dnsmasq) в набор не попадут; IPv6 не обрабатывается.

@@ -71,6 +71,11 @@ export class Api {
   probe = (d: string) => this.post<Route>(`/api/routes/${encodeURIComponent(d)}/probe`);
 
   nodes = () => this.req<Node[]>("/api/nodes");
+  testNodes = () => this.post<Node[]>("/api/nodes/test");
+  importNodes = (text: string, group: string) => this.post<{ added: string[]; note: string }>("/api/nodes/import", { text, group });
+  patchNode = (id: string, body: { name?: string; group?: string; enabled?: boolean }) =>
+    this.req(`/api/nodes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
+  delNode = (id: string) => this.req(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" });
   select = (g: string, n: string) => this.post(`/api/nodes/${g}/${n}/select`);
 
   dnsConfig = () => this.req<DnsConfig>("/api/dns/config");

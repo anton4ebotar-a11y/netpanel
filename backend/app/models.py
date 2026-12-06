@@ -36,13 +36,28 @@ class DnsIn(BaseModel):
 
 
 class Node(BaseModel):
+    id: str = ""
     name: str
     protocol: str
+    transport: str = ""
     server: str
     group: str
     alive: bool
     latency_ms: Optional[int] = None
     selected: bool = False
+    enabled: bool = True
+
+
+class NodeImport(BaseModel):
+    text: str = Field(max_length=20000)
+    group: str = "main"
+    name: str = ""  # пусто — имя из ссылки
+
+
+class NodePatch(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=40)
+    group: Optional[str] = None
+    enabled: Optional[bool] = None
 
 
 class Connection(BaseModel):

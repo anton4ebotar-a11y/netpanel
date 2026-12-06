@@ -1,0 +1,12 @@
+[Unit]
+Description=NetPanel: nft-набор и маршрутизация для VPN
+After=nftables.service network-pre.target
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/netpanel/vpn-net.sh base
+
+[Install]
+WantedBy=multi-user.target

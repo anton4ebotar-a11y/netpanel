@@ -26,7 +26,6 @@ DEVICES = [
 
 class MockBackend(Backend):
     zapret_profiles = ["tls-fake", "quic-drop", "yt-split"]
-    vpn_groups = ["auto", "finland"]
 
     def __init__(self):
         self._sel = {"auto": "fi-vless-reality", "finland": "fi-vless-reality"}
@@ -93,17 +92,17 @@ class MockBackend(Backend):
         return out
 
     # ---- VPN ----
-    async def nodes(self) -> list[Node]:
-        base = [("fi-vless-reality", "VLESS+Reality", "hel.example:443", "finland", True, 38),
-                ("fi-http", "HTTP", "hel.example:8080", "finland", True, 41),
-                ("fi-hy2", "Hysteria2", "hel.example:8443", "finland", False, None)]
-        return [Node(name=n, protocol=p, server=s, group=g, alive=a, latency_ms=(ms + random.randint(-4, 9)) if ms else None,
-                     selected=self._sel.get(g) == n) for n, p, s, g, a, ms in base]
+    async def nodes(self, specs: list[dict]) -> list[Node]:
+        from ..vpn import transport_label
+        res = []
+        for i, sp in enumerate(specs):
+            alive = sp.get("enabled", True) and i % 4 != 3
+            res.append(Node(id=sp["id"], name=sp["name"], protocol=sp["protocol"], transport=transport_label(sp),
+                            server=f"{sp['server']}:{sp['port']}", group=sp["group"], alive=alive,
+                            latency_ms=(30 + 7 * i + random.randint(0, 9)) if alive else None, enabled=sp.get("enabled", True)))
+        return res
 
     async def select_node(self, group: str, name: str) -> bool:
-        if group not in self._sel:
-            return False
-        self._sel[group] = name
         return True
 
     async def connections(self) -> AsyncIterator[list[Connection]]:

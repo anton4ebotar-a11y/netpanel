@@ -26,6 +26,7 @@ TMP=$(mktemp)
   for u in zapret2 sing-box; do
     echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
   done
+  echo "netpanel ALL=(root) NOPASSWD: $SC restart dnsmasq.service"
 } > "$TMP"
 if visudo -cf "$TMP" >/dev/null; then
   install -m 440 -o root -g root "$TMP" /etc/sudoers.d/netpanel

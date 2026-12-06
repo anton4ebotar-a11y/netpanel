@@ -17,6 +17,9 @@ import time
 from pathlib import Path
 from typing import AsyncIterator
 
+from urllib.parse import quote
+
+from ..vpn import CLASH_ADDR, TEST_URL, transport_label
 from ..conntrack import parse as conntrack_parse
 from ..dnslog import parse
 from ..zapret2 import load_catalog, write_lists
@@ -42,8 +45,16 @@ async def _run(*cmd: str, timeout: float = 10) -> tuple[int, str]:
     return p.returncode or 0, out.decode(errors="replace")
 
 
+def _atomic(path: Path, content: str, mode: int) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(content)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
 class RealBackend(Backend):
-    vpn_groups: list[str] = []
 
     @property
     def zapret_profiles(self) -> list[str]:  # порядок = порядок перебора при автоподборе
@@ -289,12 +300,64 @@ class RealBackend(Backend):
                 return {"name": u.name, "ok": False, "ms": None}
         return await asyncio.gather(*(asyncio.to_thread(one, u) for u in cfg.upstreams if u.enabled))
 
-    # ---- ещё не подключено ----
-    async def nodes(self) -> list[Node]:
-        return []
+    # ---- VPN (sing-box) ----
+    @property
+    def _sbdir(self) -> Path:
+        return Path(self.s.singbox_dir)
+
+    async def _clash(self, method: str, path: str, **kw):
+        import httpx
+        sec = self._clash_secret or self._load_secret()
+        async with httpx.AsyncClient(timeout=kw.pop("timeout", 4)) as c:
+            return await c.request(method, f"http://{CLASH_ADDR}{path}", headers={"Authorization": f"Bearer {sec}"}, **kw)
+
+    _clash_secret = ""
+
+    def _load_secret(self) -> str:
+        try:
+            self._clash_secret = json.loads((self._sbdir / "config.json").read_text())["experimental"]["clash_api"]["secret"]
+        except (OSError, ValueError, KeyError):
+            pass
+        return self._clash_secret
+
+    async def nodes(self, specs: list[dict]) -> list[Node]:
+        running = (await _run("systemctl", "is-active", "sing-box.service"))[0] == 0
+        alive: dict[str, int | None] = {}
+        chosen: dict[str, str] = {}
+        if running:
+            try:
+                data = (await self._clash("GET", "/proxies")).json().get("proxies", {})
+                for name, pr in data.items():
+                    hist = pr.get("history") or []
+                    if hist:
+                        alive[name] = hist[-1].get("delay") or None
+                    if pr.get("type") == "Selector":
+                        chosen[name] = pr.get("now", "")
+            except Exception:
+                pass
+        res = []
+        for sp in specs:
+            lat = alive.get(sp["name"])
+            res.append(Node(id=sp["id"], name=sp["name"], protocol=sp["protocol"], transport=transport_label(sp),
+                            server=f"{sp['server']}:{sp['port']}", group=sp["group"], alive=bool(lat) and sp.get("enabled", True),
+                            latency_ms=lat or None, selected=chosen.get(sp["group"]) == sp["name"], enabled=sp.get("enabled", True)))
+        return res
+
+    async def probe_nodes(self, specs: list[dict]) -> None:
+        """Замер задержки каждого узла через sing-box (Clash API): результат попадает в history и виден в nodes()."""
+        async def one(name: str):
+            try:
+                await self._clash("GET", f"/proxies/{quote(name, safe='')}/delay", params={"url": TEST_URL, "timeout": 5000}, timeout=8)
+            except Exception:
+                pass
+        await asyncio.gather(*(one(s["name"]) for s in specs if s.get("enabled", True)))
 
     async def select_node(self, group: str, name: str) -> bool:
-        raise NotAvailable("sing-box ещё не подключён")
+        try:
+            r = await self._clash("PUT", f"/proxies/{quote(group, safe='')}", json={"name": name})
+            return r.status_code < 300
+        except Exception:
+            return False  # sing-box не запущен: выбор сохранён в панели и применится при старте
 
     def set_dns(self, cfg: DnsConfig) -> None:
         self._dns_cfg = cfg
@@ -371,7 +434,7 @@ class RealBackend(Backend):
     def _zapret_installed(self) -> bool:
         return (self._zdir / "binaries" / "my" / "nfqws2").exists() or (self._zdir / "nfq2" / "nfqws2").exists()
 
-    async def apply(self, files: dict[str, str]) -> dict:
+    async def _apply_zapret(self, files: dict[str, str]) -> dict:
         if not self._zapret_installed():
             return {"written": [], "reloaded": [], "note": "zapret2 не установлен: правила сохранены в панели, но не применены"}
         written = write_lists(str(self._zdir / "ipset"), load_catalog(), files)
@@ -379,6 +442,67 @@ class RealBackend(Backend):
         # reload не нужен, если служба остановлена (выключена кнопкой): списки применятся при её запуске
         return {"written": written, "reloaded": ["zapret2"] if rc == 0 else [],
                 "note": "" if rc == 0 else "списки записаны; служба zapret2 сейчас не запущена"}
+
+    async def apply(self, files: dict[str, str]) -> dict:
+        z = await self._apply_zapret(files)
+        v = await self._apply_vpn(files)
+        notes = [x for x in (z.get("note"), v.get("note")) if x]
+        return {**z, "vpn": v, "note": "; ".join(notes)}
+
+    async def _apply_vpn(self, files: dict[str, str]) -> dict:
+        if not shutil.which("sing-box") and not Path("/usr/local/bin/sing-box").exists():
+            return {"note": "sing-box не установлен: VPN-правила сохранены, но не применены (sudo sh /opt/netpanel/current/deploy/install-singbox.sh)"}
+        d = self._sbdir
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            for rel, content in files.items():
+                if rel.startswith("singbox/vpn-") and rel.endswith(".json"):
+                    _atomic(d / Path(rel).name, content, 0o644)
+            for old in d.glob("vpn-*.json"):  # группы, у которых больше нет правил
+                if f"singbox/{old.name}" not in files:
+                    old.unlink()
+            cfg = d / "config.json"
+            new = d / "config.json.new"
+            _atomic(new, files["singbox/config.json"], 0o600)
+        except OSError as e:
+            return {"note": f"sing-box: не удалось записать конфиг: {e}"}
+        sb = shutil.which("sing-box") or "/usr/local/bin/sing-box"
+        rc, out = await _run(sb, "check", "-c", str(new), timeout=20)
+        if rc != 0:
+            new.unlink(missing_ok=True)
+            return {"note": f"sing-box: конфиг не прошёл проверку, оставлен прежний ({out.strip().splitlines()[-1] if out.strip() else rc})", "error": True}
+        os.replace(new, cfg)
+        self._clash_secret = ""
+        notes = []
+        rc, _ = await _run("sudo", "-n", "systemctl", "reload", "sing-box.service", timeout=15)
+        if rc != 0:
+            notes.append("служба sing-box не запущена, конфиг применится при её включении")
+        dn = await self._apply_dnsmasq(files.get("dnsmasq/netpanel-vpn.conf", ""))
+        if dn:
+            notes.append(dn)
+        return {"note": "; ".join(notes)}
+
+    async def _apply_dnsmasq(self, content: str) -> str:
+        p = Path(self.s.dnsmasq_vpn_conf)
+        try:
+            old = p.read_text()
+        except FileNotFoundError:
+            return "нет /etc/dnsmasq.d/netpanel-vpn.conf — выполните install-singbox.sh"
+        except OSError as e:
+            return f"dnsmasq: нет доступа к конфигу ({e})"
+        if old == content:
+            return ""
+        try:
+            p.write_text(content)
+        except OSError as e:
+            return f"dnsmasq: не удалось записать правила ({e})"
+        dm = shutil.which("dnsmasq") or "/usr/sbin/dnsmasq"
+        rc, out = await _run(dm, "--test", timeout=10)
+        if rc != 0:  # не ломаем DNS всей сети: возвращаем прежний файл
+            p.write_text(old)
+            return f"dnsmasq не принял правила, откатил ({out.strip().splitlines()[-1] if out.strip() else rc})"
+        rc, _ = await _run("sudo", "-n", "systemctl", "restart", "dnsmasq.service", timeout=20)
+        return "" if rc == 0 else "dnsmasq не перезапустился"
 
     def _profile_info(self) -> list[dict]:
         try:

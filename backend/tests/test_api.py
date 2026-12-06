@@ -45,9 +45,9 @@ def test_overview_nodes_dns_probe(client):
 
 
 def test_select_node(client):
-    assert client.post("/api/nodes/finland/fi-http/select", headers=H).status_code == 200
+    assert client.post("/api/nodes/finland/fi-ws/select", headers=H).status_code == 200
     sel = [n for n in client.get("/api/nodes", headers=H).json() if n["selected"]]
-    assert sel[0]["name"] == "fi-http"
+    assert [n["name"] for n in sel if n["group"] == "finland"] == ["fi-ws"]
     assert client.post("/api/nodes/zzz/fi-http/select", headers=H).status_code == 404
 
 

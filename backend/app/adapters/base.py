@@ -12,10 +12,9 @@ class Backend(ABC):
     """Единая точка связи с реальными службами (sing-box, AdGuard, zapret, система)."""
 
     zapret_profiles: list[str]
-    vpn_groups: list[str]
 
     @abstractmethod
-    async def nodes(self) -> list[Node]: ...
+    async def nodes(self, specs: list[dict]) -> list[Node]: ...
 
     @abstractmethod
     async def select_node(self, group: str, name: str) -> bool: ...

@@ -6,7 +6,7 @@ export interface Route {
   domain: string; mode: Mode; target: string | null; dns: string | null;
   source: "auto" | "manual"; note: string; probe: Probe | null; updated_at: number;
 }
-export interface Node { name: string; protocol: string; server: string; group: string; alive: boolean; latency_ms: number | null; selected: boolean }
+export interface Node { id: string; name: string; protocol: string; transport: string; server: string; group: string; alive: boolean; latency_ms: number | null; selected: boolean; enabled: boolean }
 export interface Conn { id: string; host: string; rule: string; chain: string; up: number; down: number; started: number; client: string }
 export interface Options { zapret_profiles: string[]; vpn_groups: string[]; dns_upstreams: string[]; modes: Mode[] }
 

@@ -1,3 +1,6 @@
+import json
+import secrets
+import uuid
 import asyncio
 import contextlib
 import hmac
@@ -16,7 +19,8 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, NameIn, PolicyIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, NodeImport, NodePatch, PolicyIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from . import vpn as vpnlib
 from .render import render_all
 from .updater import UpdateError, Updater
 from .version import read_version
@@ -32,6 +36,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     if s.mode == "mock" and store.count() == 0:
         seed(store)
+
+    def specs() -> list[dict]:
+        return store.get_setting("vpn_nodes", [])
+
+    def vpn_groups() -> list[str]:
+        return vpnlib.groups_of(specs())
 
     def dns_cfg() -> DnsConfig:
         raw = store.get_setting("dns")
@@ -116,7 +126,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/options", dependencies=A)
     def options():
-        return {"zapret_profiles": backend.zapret_profiles, "vpn_groups": backend.vpn_groups,
+        return {"zapret_profiles": backend.zapret_profiles, "vpn_groups": vpn_groups(),
                 "dns_upstreams": [u.name for u in dns_cfg().upstreams if u.enabled], "modes": ["direct", "zapret", "vpn", "block"]}
 
     # ---- режим «чистая сеть» ----
@@ -183,7 +193,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         by_mode = {m: 0 for m in ("direct", "zapret", "vpn", "block")}
         for r in routes:
             by_mode[r.mode] += 1
-        nodes = await backend.nodes()
+        nodes = await backend.nodes(specs())
         log = await backend.dns_log(500)
         return {"routes_total": len(routes), "by_mode": by_mode, "manual": sum(r.source == "manual" for r in routes),
                 "nodes_alive": sum(n.alive for n in nodes), "nodes_total": len(nodes),
@@ -202,7 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "bad domain")
         if body.mode == "zapret" and body.target not in backend.zapret_profiles:
             raise HTTPException(422, "unknown zapret profile")
-        if body.mode == "vpn" and body.target not in backend.vpn_groups:
+        if body.mode == "vpn" and body.target not in vpn_groups():
             raise HTTPException(422, "unknown vpn group")
         if body.dns and body.dns not in [u.name for u in dns_cfg().upstreams]:
             raise HTTPException(422, "unknown dns upstream")
@@ -243,14 +253,94 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return store.upsert(r)
 
     # ---- узлы ----
+    async def node_state():
+        res = await backend.nodes(specs())
+        sel = store.get_setting("vpn_selected", {})
+        for g in {n.group for n in res}:
+            members = [n for n in res if n.group == g]
+            if not any(n.selected for n in members):  # служба не сообщила выбор: берём сохранённый или первый
+                pick = next((n for n in members if n.name == sel.get(g)), members[0])
+                pick.selected = True
+        return res
+
     @app.get("/api/nodes", dependencies=A)
     async def nodes():
-        return await backend.nodes()
+        return await node_state()
+
+    @app.post("/api/nodes/test", dependencies=A)
+    async def nodes_test():
+        probe = getattr(backend, "probe_nodes", None)
+        if probe:
+            await probe(specs())
+        return await node_state()
+
+    @app.post("/api/nodes/import", dependencies=A)
+    async def nodes_import(body: NodeImport):
+        if not vpnlib.GROUP_RE.match(body.group):
+            raise HTTPException(422, "Группа: латиница, цифры, - и _, до 24 символов")
+        try:
+            new = vpnlib.parse_input(body.text)
+        except vpnlib.VpnError as e:
+            raise HTTPException(422, str(e))
+        cur = specs()
+        names = {x["name"] for x in cur}
+        for n in new:
+            if body.name and len(new) == 1:
+                n["name"] = body.name.strip()[:40]
+            base = (n["name"] or "node")[:40]
+            name, i = base, 2
+            while name in names or name in ("direct", "auto") or name == body.group:
+                name, i = f"{base} {i}", i + 1
+            n["name"] = name
+            names.add(name)
+            n.update(id=uuid.uuid4().hex[:8], group=body.group, enabled=True)
+            cur.append(n)
+        store.set_setting("vpn_nodes", cur)
+        store.add_event("node", f"Добавлено узлов: {len(new)} ({', '.join(n['name'] for n in new)})")
+        res = await do_apply(quiet=True)
+        return {"ok": True, "added": [n["name"] for n in new], "note": res.get("note", "") if isinstance(res, dict) else ""}
+
+    @app.patch("/api/nodes/{nid}", dependencies=A)
+    async def nodes_patch(nid: str, body: NodePatch):
+        cur = specs()
+        n = next((x for x in cur if x["id"] == nid), None)
+        if not n:
+            raise HTTPException(404, "unknown node")
+        if body.group is not None:
+            if not vpnlib.GROUP_RE.match(body.group):
+                raise HTTPException(422, "Группа: латиница, цифры, - и _, до 24 символов")
+            n["group"] = body.group
+        if body.name is not None and body.name.strip():
+            nm = body.name.strip()
+            if nm != n["name"] and (nm in {x["name"] for x in cur} or nm in ("direct", "auto")):
+                raise HTTPException(409, "Такое имя уже есть")
+            n["name"] = nm
+        if body.enabled is not None:
+            n["enabled"] = body.enabled
+        store.set_setting("vpn_nodes", cur)
+        await do_apply(quiet=True)
+        return {"ok": True}
+
+    @app.delete("/api/nodes/{nid}", dependencies=A)
+    async def nodes_delete(nid: str):
+        cur = specs()
+        gone = next((x for x in cur if x["id"] == nid), None)
+        if not gone:
+            raise HTTPException(404, "unknown node")
+        store.set_setting("vpn_nodes", [x for x in cur if x["id"] != nid])
+        store.add_event("node", f"Узел удалён: {gone['name']}")
+        await do_apply(quiet=True)
+        return {"ok": True}
 
     @app.post("/api/nodes/{group}/{name}/select", dependencies=A)
     async def select(group: str, name: str):
-        if not await backend.select_node(group, name):
-            raise HTTPException(404, "unknown group")
+        sp = specs()
+        if not any(x["group"] == group and x["name"] == name for x in sp):
+            raise HTTPException(404, "unknown node")
+        sel = store.get_setting("vpn_selected", {})
+        sel[group] = name
+        store.set_setting("vpn_selected", sel)
+        await backend.select_node(group, name)  # сразу, без перезагрузки конфига
         store.add_event("node", f"Группа {group}: активен {name}")
         return {"ok": True}
 
@@ -393,11 +483,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def do_apply(quiet: bool = False):
         pol = store.policies()
         direct = [d.ip for d in await backend.devices() if pol.get(d.mac) == "direct"]
-        files = render_all(store.list(), dns_cfg(), direct, current_mode()["mode"])
+        routes_now = store.list()
+        files = render_all(routes_now, dns_cfg(), direct, current_mode()["mode"])
+        sp = specs()
+        secret = store.get_setting("clash_secret")
+        if not secret:
+            secret = secrets.token_hex(16)
+            store.set_setting("clash_secret", secret)
+        used = {r.target for r in routes_now if r.mode == "vpn" and r.target}
+        cfg = vpnlib.render_config(sp, used, store.get_setting("vpn_selected", {}), secret, f"{s.singbox_dir}")
+        files["singbox/config.json"] = json.dumps(cfg, indent=2, ensure_ascii=False)
+        files["dnsmasq/netpanel-vpn.conf"] = vpnlib.render_dnsmasq(
+            [r.domain for r in routes_now if r.mode == "vpn" and r.target in vpnlib.groups_of(sp) and "/" not in r.domain
+             and not r.domain.replace(".", "").isdigit()])
         for rel, content in files.items():
             path = os.path.join(s.out_dir, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w") as f:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if rel == "singbox/config.json" else 0o644)
+            with os.fdopen(fd, "w") as f:
                 f.write(content)
         res = await backend.apply(files)
         if not quiet:
@@ -511,6 +614,15 @@ def seed(store: Store):
     ]
     for d, m, t, dns, src, ok, ms in rows:
         store.upsert(Route(domain=d, mode=m, target=t, dns=dns, source=src, probe=Probe(ok=ok, ms=ms, at=now)))
+    store.set_setting("vpn_nodes", [
+        {"id": "demo0001", "name": "fi-vless-reality", "protocol": "vless", "server": "hel.example", "port": 443, "group": "finland", "enabled": True,
+         "p": {"uuid": "11111111-1111-1111-1111-111111111111", "network": "tcp", "security": "reality", "flow": "xtls-rprx-vision", "sni": "x.com",
+               "fp": "chrome", "pbk": "AAAA", "sid": "01"}},
+        {"id": "demo0002", "name": "fi-ws", "protocol": "vless", "server": "hel.example", "port": 443, "group": "finland", "enabled": True,
+         "p": {"uuid": "11111111-1111-1111-1111-111111111111", "network": "ws", "security": "tls", "sni": "hel.example", "path": "/ws", "host": "hel.example"}},
+        {"id": "demo0003", "name": "de-http", "protocol": "http", "server": "de.example", "port": 8080, "group": "main", "enabled": True,
+         "p": {"username": "", "password": "", "tls": False}},
+    ])
     store.add_event("system", "Панель запущена (тестовый режим)")
 
 
