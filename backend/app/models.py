@@ -144,3 +144,22 @@ class Event(BaseModel):
     ts: float
     kind: str
     text: str
+
+
+class RemoteConfigIn(BaseModel):
+    endpoint: Optional[str] = Field(default=None, max_length=253)
+    port: Optional[int] = None
+
+
+class RemotePowerIn(BaseModel):
+    enabled: bool
+
+
+class RemotePeerIn(BaseModel):
+    name: str = Field(max_length=40)
+    mode: Literal["full", "lan"] = "full"
+
+
+class RemotePeerPatch(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=40)
+    enabled: Optional[bool] = None

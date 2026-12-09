@@ -102,6 +102,26 @@ class MockBackend(Backend):
                             latency_ms=(30 + 7 * i + random.randint(0, 9)) if alive else None, enabled=sp.get("enabled", True)))
         return res
 
+    _wg = {"active": False, "conf": ""}
+
+    async def wg_state(self) -> dict:
+        dump = ""
+        if self._wg["active"]:
+            import re as _re
+            keys = _re.findall(r"PublicKey = (\S+)", self._wg["conf"])
+            now = int(time.time())
+            dump = "srv\tpub\t51820\toff\n" + "".join(f"{k}\t(none)\t203.0.113.7:4000{i}\t10.66.0.{i + 2}/32\t{now - 20 * i}\t{1000 * (i + 1)}\t{5000 * (i + 1)}\toff\n" for i, k in enumerate(keys))
+        return {"installed": True, "active": self._wg["active"], "dump": dump}
+
+    async def wg_write(self, conf: str) -> None:
+        self._wg["conf"] = conf
+
+    async def wg_power(self, on: bool) -> None:
+        self._wg["active"] = on
+
+    async def wan_ip(self) -> str:
+        return "95.24.10.20"
+
     async def select_node(self, group: str, name: str) -> bool:
         return True
 

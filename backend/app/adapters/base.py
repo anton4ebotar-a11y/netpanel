@@ -40,6 +40,21 @@ class Backend(ABC):
         """Включить/выключить все службы обхода разом. enabled=False -> чистая сеть."""
         return {"enabled": enabled, "services": {}}
 
+    # ---- WireGuard-сервер (удалённый доступ) ----
+    async def wg_state(self) -> dict:
+        """{installed, active, dump} — dump это вывод `wg show wg0 dump` (пустой, если интерфейса нет)."""
+        return {"installed": False, "active": False, "dump": ""}
+
+    async def wg_write(self, conf: str) -> None:
+        """Записать конфиг сервера; если сервер запущен — применить без разрыва соединений."""
+        raise NotAvailable("не поддерживается")
+
+    async def wg_power(self, on: bool) -> None:
+        raise NotAvailable("не поддерживается")
+
+    async def wan_ip(self) -> str:
+        return ""
+
     def set_dns(self, cfg: DnsConfig) -> None:  # уведомление о новой конфигурации
         pass
 

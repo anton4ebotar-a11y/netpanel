@@ -61,3 +61,7 @@ export interface Device {
 export interface EventT { id: number; ts: number; kind: string; text: string }
 
 export interface AutotuneResult { ok: boolean; mode: Mode | null; strategy: string | null; message: string; trace: { strategy: string; ok: boolean; ms: number | null; kb: number | null; detail: string }[] }
+
+export interface RemotePeer { id: string; name: string; ip: string; mode: "full" | "lan"; enabled: boolean; online: boolean; handshake: number | null; endpoint: string; down: number; up: number }
+export interface RemoteState { installed: boolean; active: boolean; port: number; endpoint: string; wan_ip: string; public_ip: boolean | null; peers: RemotePeer[] }
+export interface RemoteNewPeer { id: string; name: string; config: string; qr: string }

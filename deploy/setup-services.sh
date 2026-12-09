@@ -27,6 +27,8 @@ TMP=$(mktemp)
     echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
   done
   echo "netpanel ALL=(root) NOPASSWD: $SC restart dnsmasq.service"
+  WG=$(command -v wg || echo /usr/bin/wg)
+  echo "netpanel ALL=(root) NOPASSWD: $WG show wg0 dump, $SC reload netpanel-wg.service, $SC enable --now netpanel-wg.service, $SC disable --now netpanel-wg.service"
 } > "$TMP"
 if visudo -cf "$TMP" >/dev/null; then
   install -m 440 -o root -g root "$TMP" /etc/sudoers.d/netpanel

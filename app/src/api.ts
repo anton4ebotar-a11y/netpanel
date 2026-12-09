@@ -1,5 +1,5 @@
 import type {
-  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult,
+  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, RemoteState, RemoteNewPeer,
 } from "./types";
 
 export interface Conf { url: string; token: string }
@@ -71,6 +71,13 @@ export class Api {
   probe = (d: string) => this.post<Route>(`/api/routes/${encodeURIComponent(d)}/probe`);
 
   nodes = () => this.req<Node[]>("/api/nodes");
+  remote = () => this.req<RemoteState>("/api/remote");
+  remoteConfig = (body: { endpoint?: string; port?: number }) => this.req<RemoteState>("/api/remote", { method: "PUT", body: JSON.stringify(body) });
+  remotePower = (enabled: boolean) => this.req<RemoteState>("/api/remote/power", { method: "PUT", body: JSON.stringify({ enabled }) });
+  remoteAddPeer = (name: string, mode: "full" | "lan") => this.post<RemoteNewPeer>("/api/remote/peers", { name, mode });
+  remotePatchPeer = (id: string, body: { name?: string; enabled?: boolean }) =>
+    this.req<RemoteState>(`/api/remote/peers/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
+  remoteDelPeer = (id: string) => this.req<RemoteState>(`/api/remote/peers/${encodeURIComponent(id)}`, { method: "DELETE" });
   testNodes = () => this.post<Node[]>("/api/nodes/test");
   importNodes = (text: string, group: string) => this.post<{ added: string[]; note: string }>("/api/nodes/import", { text, group });
   patchNode = (id: string, body: { name?: string; group?: string; enabled?: boolean }) =>

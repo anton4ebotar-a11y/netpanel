@@ -35,6 +35,7 @@ class Settings:
     tune_settle: float = float(os.getenv("PANEL_TUNE_SETTLE", "0.8"))  # пауза после перезагрузки списков перед проверкой
     singbox_dir: str = os.getenv("PANEL_SINGBOX_DIR", "/var/lib/netpanel/singbox")
     dnsmasq_vpn_conf: str = os.getenv("PANEL_DNSMASQ_VPN", "/etc/dnsmasq.d/netpanel-vpn.conf")
+    wg_dir: str = os.getenv("PANEL_WG_DIR", "/var/lib/netpanel/wg")
     zapret_dir: str = os.getenv("PANEL_ZAPRET_DIR", "/opt/zapret2")
     bypass_services: str = "zapret2,sing-box"  # службы обхода (имена systemd-юнитов)
     self_restart: bool = field(default_factory=lambda: _b("PANEL_SELF_RESTART", "1"))

@@ -166,6 +166,41 @@ class RealBackend(Backend):
                 return int(f[0]), int(f[8])
         return None
 
+    # ---- WireGuard-сервер ----
+    async def wg_state(self) -> dict:
+        rc, _ = await _run("systemctl", "cat", "netpanel-wg.service")
+        if rc != 0:
+            return {"installed": False, "active": False, "dump": ""}
+        active = (await _run("systemctl", "is-active", "netpanel-wg.service"))[0] == 0
+        dump = ""
+        if active:
+            rc, out = await _run("sudo", "-n", "wg", "show", "wg0", "dump", timeout=5)
+            dump = out if rc == 0 else ""
+        return {"installed": True, "active": active, "dump": dump}
+
+    async def wg_write(self, conf: str) -> None:
+        d = Path(self.s.wg_dir)
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            _atomic(d / "wg0.conf", conf, 0o600)
+        except OSError as e:
+            raise NotAvailable(f"Не удалось записать конфиг WireGuard: {e}")
+        if (await _run("systemctl", "is-active", "netpanel-wg.service"))[0] == 0:
+            rc, out = await _run("sudo", "-n", "systemctl", "reload", "netpanel-wg.service", timeout=20)
+            if rc != 0:
+                raise NotAvailable(f"WireGuard не принял конфиг: {out.strip()[-200:]}")
+
+    async def wg_power(self, on: bool) -> None:
+        if (await _run("systemctl", "cat", "netpanel-wg.service"))[0] != 0:
+            raise NotAvailable("Сервер WireGuard не установлен: sudo sh /opt/netpanel/current/deploy/install-wg-server.sh")
+        rc, out = await _run("sudo", "-n", "systemctl", *(("enable", "--now") if on else ("disable", "--now")), "netpanel-wg.service", timeout=30)
+        if rc != 0:
+            raise NotAvailable(f"Не удалось {'включить' if on else 'выключить'} WireGuard: {out.strip()[-200:]}")
+
+    async def wan_ip(self) -> str:
+        ip = (await self._wan()).get("ip", "")
+        return "" if ip in ("—", None) else ip
+
     async def _wan(self) -> dict:
         rc, out = await _run("ip", "-j", "addr", "show", "ppp0")
         if rc == 0:

@@ -19,8 +19,9 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, NameIn, NodeImport, NodePatch, PolicyIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
 from . import vpn as vpnlib
+from . import wgserver as wg
 from .render import render_all
 from .updater import UpdateError, Updater
 from .version import read_version
@@ -343,6 +344,114 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await backend.select_node(group, name)  # сразу, без перезагрузки конфига
         store.add_event("node", f"Группа {group}: активен {name}")
         return {"ok": True}
+
+    # ---- удалённый доступ (WireGuard-сервер) ----
+    LAN_NETS = ["192.168.50.0/24", "192.168.60.0/24"]
+
+    def wg_cfg() -> dict:
+        return store.get_setting("wg", {})
+
+    def wg_peers() -> list[dict]:
+        return store.get_setting("wg_peers", [])
+
+    def wg_ensure_keys() -> dict:
+        c = wg_cfg()
+        if not c.get("private_key"):
+            c["private_key"], c["public_key"] = wg.gen_keypair()
+        c.setdefault("port", wg.DEFAULT_PORT)
+        store.set_setting("wg", c)
+        return c
+
+    async def wg_push() -> None:
+        c = wg_ensure_keys()
+        await backend.wg_write(wg.render_server_conf(c["private_key"], c["port"], wg_peers()))
+
+    async def wg_view() -> dict:
+        c, st = wg_cfg(), await backend.wg_state()
+        live = wg.parse_dump(st["dump"]) if st["dump"] else {}
+        wan = await backend.wan_ip()
+        endpoint = c.get("endpoint") or ""
+        peers = []
+        for p in wg_peers():
+            lv = live.get(p["public_key"], {})
+            peers.append({"id": p["id"], "name": p["name"], "ip": p["ip"], "mode": p["mode"], "enabled": p.get("enabled", True),
+                          "online": lv.get("online", False), "handshake": lv.get("handshake"), "endpoint": lv.get("endpoint", ""),
+                          "down": lv.get("tx", 0), "up": lv.get("rx", 0)})  # с точки зрения клиента: скачал = отправил сервер
+        return {"installed": st["installed"], "active": st["active"], "port": c.get("port", wg.DEFAULT_PORT), "endpoint": endpoint,
+                "wan_ip": wan, "public_ip": wg.is_public_ip(wan) if wan else None, "peers": peers}
+
+    @app.get("/api/remote", dependencies=A)
+    async def remote():
+        return await wg_view()
+
+    @app.put("/api/remote", dependencies=A)
+    async def remote_config(body: RemoteConfigIn):
+        c = wg_ensure_keys()
+        try:
+            if body.endpoint is not None:
+                c["endpoint"] = wg.valid_endpoint(body.endpoint) if body.endpoint.strip() else ""
+            if body.port is not None:
+                c["port"] = wg.valid_port(body.port)
+        except wg.WgError as e:
+            raise HTTPException(422, str(e))
+        store.set_setting("wg", c)
+        await wg_push()
+        return await wg_view()
+
+    @app.put("/api/remote/power", dependencies=A)
+    async def remote_power(body: RemotePowerIn):
+        if body.enabled:
+            await wg_push()
+        await backend.wg_power(body.enabled)
+        store.add_event("remote", "Удалённый доступ " + ("включён" if body.enabled else "выключен"))
+        return await wg_view()
+
+    @app.post("/api/remote/peers", dependencies=A)
+    async def remote_peer_add(body: RemotePeerIn):
+        c = wg_ensure_keys()
+        endpoint = c.get("endpoint") or await backend.wan_ip()
+        if not endpoint:
+            raise HTTPException(422, "Сначала укажите адрес мини-ПК снаружи (домен или белый IP)")
+        peers = wg_peers()
+        try:
+            peer, priv = wg.new_peer(peers, body.name, body.mode)
+        except wg.WgError as e:
+            raise HTTPException(422, str(e))
+        peers.append(peer)
+        store.set_setting("wg_peers", peers)
+        await wg_push()
+        text = wg.client_conf(peer, priv, c["public_key"], endpoint, c["port"], LAN_NETS)
+        store.add_event("remote", f"Добавлен клиент {peer['name']} ({peer['ip']})")
+        # приватный ключ клиента отдаётся один раз и нигде не сохраняется
+        return {"id": peer["id"], "name": peer["name"], "config": text, "qr": wg.qr_data_uri(text)}
+
+    @app.patch("/api/remote/peers/{pid}", dependencies=A)
+    async def remote_peer_patch(pid: str, body: RemotePeerPatch):
+        peers = wg_peers()
+        p = next((x for x in peers if x["id"] == pid), None)
+        if not p:
+            raise HTTPException(404, "unknown peer")
+        if body.name is not None and body.name.strip():
+            nm = " ".join(body.name.split())
+            if any(x["name"].lower() == nm.lower() and x["id"] != pid for x in peers):
+                raise HTTPException(409, "Такое имя уже есть")
+            p["name"] = nm
+        if body.enabled is not None:
+            p["enabled"] = body.enabled
+        store.set_setting("wg_peers", peers)
+        await wg_push()
+        return await wg_view()
+
+    @app.delete("/api/remote/peers/{pid}", dependencies=A)
+    async def remote_peer_del(pid: str):
+        peers = wg_peers()
+        gone = next((x for x in peers if x["id"] == pid), None)
+        if not gone:
+            raise HTTPException(404, "unknown peer")
+        store.set_setting("wg_peers", [x for x in peers if x["id"] != pid])
+        await wg_push()
+        store.add_event("remote", f"Клиент удалён: {gone['name']}")
+        return await wg_view()
 
     # ---- DNS ----
     @app.get("/api/dns/config", dependencies=A)

@@ -1,0 +1,15 @@
+[Unit]
+Description=NetPanel: WireGuard-сервер (удалённый доступ)
+After=network-online.target nftables.service
+Wants=network-online.target
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/netpanel/wg-ctl.sh up
+ExecReload=/usr/local/lib/netpanel/wg-ctl.sh reload
+ExecStop=/usr/local/lib/netpanel/wg-ctl.sh down
+
+[Install]
+WantedBy=multi-user.target

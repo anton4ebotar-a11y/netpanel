@@ -10,12 +10,13 @@ import Zapret from "./views/Zapret";
 import Devices from "./views/Devices";
 import Connections from "./views/Connections";
 import Nodes from "./views/Nodes";
+import Remote from "./views/Remote";
 import Events from "./views/Events";
 import Settings from "./views/Settings";
 
 const TABS = [
   ["overview", "Обзор"], ["domains", "Домены"], ["dns", "DNS"], ["zapret", "Zapret"], ["devices", "Устройства"],
-  ["conns", "Соединения"], ["nodes", "VPN"], ["events", "События"], ["settings", "Настройки"],
+  ["conns", "Соединения"], ["nodes", "VPN"], ["remote", "Доступ"], ["events", "События"], ["settings", "Настройки"],
 ] as const;
 type Tab = (typeof TABS)[number][0];
 
@@ -101,6 +102,7 @@ export default function App() {
             {tab === "devices" && <Devices {...ctx} />}
             {tab === "conns" && <Connections {...ctx} />}
             {tab === "nodes" && <Nodes {...ctx} />}
+            {tab === "remote" && <Remote {...ctx} />}
             {tab === "events" && <Events {...ctx} />}
             {tab === "settings" && <Settings {...ctx} conf={conf} onSave={(c) => { saveConf(c); setConf(c); toast("Сохранено"); }} />}
           </div>
