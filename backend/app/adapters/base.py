@@ -76,6 +76,9 @@ class Backend(ABC):
     @abstractmethod
     async def zapret_info(self) -> dict: ...
 
+    async def zapret_selfcheck(self, expected: dict[str, int]) -> list[dict]:
+        raise NotAvailable("не поддерживается")
+
     @abstractmethod
     async def zapret_check(self) -> dict: ...
 

@@ -1,5 +1,5 @@
 import type {
-  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, RemoteState, RemoteNewPeer,
+  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, SelfCheckItem, RemoteState, RemoteNewPeer,
 } from "./types";
 
 export interface Conf { url: string; token: string }
@@ -62,12 +62,13 @@ export class Api {
   updateRollback = () => this.post<{ ok: boolean; version: string; restarting: boolean }>("/api/update/rollback");
 
   routes = (q = "", mode = "") => this.req<Route[]>(`/api/routes?q=${encodeURIComponent(q)}${mode ? `&mode=${mode}` : ""}`);
-  putRoute = (domain: string, body: { mode: Mode; target: string | null; dns: string | null; note: string }) =>
+  putRoute = (domain: string, body: { mode: Mode; target: string | null; dns: string | null; note: string; minutes?: number | null }) =>
     this.req<Route>(`/api/routes/${encodeURIComponent(domain)}`, { method: "PUT", body: JSON.stringify(body) });
   putRouteDns = (domain: string, dns: string | null) =>
     this.req<Route>(`/api/routes/${encodeURIComponent(domain)}/dns`, { method: "PUT", body: JSON.stringify({ dns }) });
   delRoute = (d: string) => this.req(`/api/routes/${encodeURIComponent(d)}`, { method: "DELETE" });
-  autotune = (d: string) => this.post<AutotuneResult>(`/api/routes/${encodeURIComponent(d)}/autotune`);
+  autotune = (d: string, minutes?: number | null) => this.post<AutotuneResult>(`/api/routes/${encodeURIComponent(d)}/autotune`, minutes ? { minutes } : undefined);
+  zapretSelfcheck = () => this.post<{ checks: SelfCheckItem[] }>("/api/zapret/selfcheck");
   probe = (d: string) => this.post<Route>(`/api/routes/${encodeURIComponent(d)}/probe`);
 
   nodes = () => this.req<Node[]>("/api/nodes");

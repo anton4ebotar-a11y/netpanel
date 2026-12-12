@@ -22,7 +22,7 @@ from urllib.parse import quote
 from ..vpn import CLASH_ADDR, TEST_URL, transport_label
 from ..conntrack import parse as conntrack_parse
 from ..dnslog import parse
-from ..zapret2 import load_catalog, write_lists
+from ..zapret2 import PLACEHOLDER, load_catalog, write_lists
 from ..probe import deep_probe
 from ..models import Connection, Device, DnsConfig, DnsQuery, Node, Probe
 from .base import Backend, NotAvailable
@@ -545,17 +545,101 @@ class RealBackend(Backend):
         except (OSError, ValueError):
             return []
 
+    @staticmethod
+    def _nfq_packets(queue: int = 200) -> int | None:
+        """Сколько пакетов прошло через очередь nfqueue (id_sequence); читается без root."""
+        try:
+            for ln in Path("/proc/net/netfilter/nfnetlink_queue").read_text().splitlines():
+                f = ln.split()
+                if len(f) >= 8 and f[0] == str(queue):
+                    return int(f[7])
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def _clean_version(raw: str | None) -> str | None:
+        if not raw:
+            return None
+        raw = raw.strip()
+        return "сборка " + raw.split("version", 1)[1].strip() if "self-built version" in raw else raw
+
     async def zapret_info(self) -> dict:
         inst = self._zapret_installed()
-        ver = running = None
+        ver = running = since = None
         if inst:
             exe = self._zdir / "binaries" / "my" / "nfqws2"
             rc, out = await _run(str(exe), "--version", timeout=5)
-            ver = out.splitlines()[0].strip() if rc == 0 and out else None
+            ver = self._clean_version(out.splitlines()[0] if rc == 0 and out else None)
             rc, _ = await _run("systemctl", "is-active", "zapret2.service")
             running = rc == 0
+            if running:
+                rc, out = await _run("systemctl", "show", "zapret2.service", "-p", "ActiveEnterTimestampMonotonic", "--value")
+                try:
+                    mono = int(out.strip()) / 1e6
+                    up = float(Path("/proc/uptime").read_text().split()[0])
+                    since = time.time() - max(0.0, up - mono)
+                except (ValueError, OSError):
+                    since = None
         return {"installed": inst, "version": ver, "latest": None, "update_available": False, "running": bool(running),
-                "since": None, "checked": None, "updated": None, "nfqws_queue": 200, "profiles": self._profile_info()}
+                "since": since, "checked": None, "updated": None, "nfqws_queue": 200, "queue_packets": self._nfq_packets(),
+                "profiles": self._profile_info()}
+
+    async def zapret_selfcheck(self, expected: dict[str, int]) -> list[dict]:
+        res: list[dict] = []
+
+        def add(ok, title, detail):
+            res.append({"ok": ok, "title": title, "detail": detail})
+
+        if not self._zapret_installed():
+            return [{"ok": False, "title": "zapret2", "detail": "не установлен: sudo sh /opt/netpanel/current/deploy/install-zapret2.sh"}]
+        rc, _ = await _run("systemctl", "is-active", "zapret2.service")
+        add(rc == 0, "Служба zapret2", "запущена" if rc == 0 else "остановлена (netctl zapret on или переключатель в панели)")
+        rc, _ = await _run("pgrep", "-x", "nfqws2")
+        add(rc == 0, "Процесс nfqws2", "работает" if rc == 0 else "не найден: journalctl -u zapret2 -n 30")
+        rc, out = await _run("sudo", "-n", "nft", "list", "table", "inet", "zapret2", timeout=8)
+        if rc != 0:
+            add(None, "Правила nftables", "не удалось прочитать (нет права: выполните setup-services.sh) либо таблицы inet zapret2 нет")
+        else:
+            q = "queue" in out
+            add(q, "Правила nftables", "есть, пакеты направляются в nfqws2" if q else "таблица есть, но в очередь ничего не направляется")
+        try:
+            cfg = (self._zdir / "config").read_text()
+            ok = "NetPanel" in cfg and "hostlist-s1.txt" in cfg
+            add(ok, "Конфиг zapret2", "профили NetPanel на месте" if ok else "конфиг не от NetPanel: повторите install-zapret2.sh")
+        except OSError as e:
+            add(False, "Конфиг zapret2", f"не читается: {e}")
+        lists = {}
+        for sid in (p["name"] for p in self._profile_info()):
+            try:
+                lines = [x.strip() for x in (self._zdir / "ipset" / f"hostlist-{sid}.txt").read_text().splitlines() if x.strip()]
+                lists[sid] = len([x for x in lines if x != PLACEHOLDER])
+            except OSError:
+                lists[sid] = None
+        total = sum(expected.values())
+        mismatch = [s for s in lists if (lists[s] or 0) != expected.get(s, 0)]
+        if total == 0:
+            add(False, "Домены в обходе", "в zapret нет ни одного домена: он обрабатывает только домены из списков. Добавьте домен ниже")
+        elif mismatch:
+            add(None, "Списки доменов", f"не совпадают с правилами ({', '.join(mismatch)}): нажмите «Применить правила»")
+        else:
+            add(True, "Списки доменов", f"{total} шт., синхронизированы")
+        before = self._nfq_packets()
+        if before is None:
+            add(None, "Живой трафик", "очередь 200 не найдена в /proc/net/netfilter/nfnetlink_queue (nfqws2 не подключён к очереди)")
+        else:
+            import ssl
+            try:  # пробное TLS-соединение: ClientHello должен пройти через очередь
+                ctx = ssl.create_default_context()
+                _, w = await asyncio.wait_for(asyncio.open_connection("1.1.1.1", 443, ssl=ctx, server_hostname="one.one.one.one"), 6)
+                w.close()
+            except Exception:  # noqa: BLE001 — важен сам факт пакетов, а не успех соединения
+                pass
+            await asyncio.sleep(0.6)
+            after = self._nfq_packets() or 0
+            add(after > before, "Живой трафик", f"через nfqws2 прошло +{after - before} пакетов" if after > before
+                else "счётчик очереди не растёт: правила nft не перехватывают исходящий трафик (проверьте IFACE_WAN=ppp0 и flowoffload)")
+        return res
 
     async def zapret_check(self) -> dict:
         raise NotAvailable("zapret2 обновляется вместе с панелью (раздел «Настройки → Обновление»)")

@@ -22,6 +22,8 @@ class Route(BaseModel):
     note: str = ""
     probe: Optional[Probe] = None
     updated_at: float = 0
+    expires_at: Optional[float] = None  # временное правило: по истечении возвращается прежнее (prev) или удаляется
+    prev: Optional[dict] = None  # {"mode","target"} — что было до временного правила
 
 
 class RouteIn(BaseModel):
@@ -29,6 +31,7 @@ class RouteIn(BaseModel):
     target: Optional[str] = None
     dns: Optional[str] = None
     note: str = Field(default="", max_length=200)
+    minutes: Optional[int] = Field(default=None, ge=1, le=10080)  # временное правило на N минут
 
 
 class DnsIn(BaseModel):
@@ -163,3 +166,7 @@ class RemotePeerIn(BaseModel):
 class RemotePeerPatch(BaseModel):
     name: Optional[str] = Field(default=None, max_length=40)
     enabled: Optional[bool] = None
+
+
+class AutotuneIn(BaseModel):
+    minutes: Optional[int] = Field(default=None, ge=1, le=10080)

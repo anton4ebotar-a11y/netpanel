@@ -5,6 +5,7 @@ export interface ServicesState { master_on: boolean; items: Service[] }
 export interface Route {
   domain: string; mode: Mode; target: string | null; dns: string | null;
   source: "auto" | "manual"; note: string; probe: Probe | null; updated_at: number;
+  expires_at?: number | null; prev?: { mode: Mode; target: string | null } | null;
 }
 export interface Node { id: string; name: string; protocol: string; transport: string; server: string; group: string; alive: boolean; latency_ms: number | null; selected: boolean; enabled: boolean }
 export interface Conn { id: string; host: string; rule: string; chain: string; up: number; down: number; started: number; client: string }
@@ -51,7 +52,7 @@ export interface DnsTest { name: string; ok: boolean; ms: number | null }
 
 export interface Zapret {
   installed: boolean; version: string | null; latest: string | null; update_available: boolean; running: boolean;
-  since: number | null; checked: number | null; updated: number | null; nfqws_queue: number | null;
+  since: number | null; checked: number | null; updated: number | null; nfqws_queue: number | null; queue_packets?: number | null;
   profiles: { name: string; args: string; hits: number; domains: number }[];
 }
 export interface Device {
@@ -65,3 +66,5 @@ export interface AutotuneResult { ok: boolean; mode: Mode | null; strategy: stri
 export interface RemotePeer { id: string; name: string; ip: string; mode: "full" | "lan"; enabled: boolean; online: boolean; handshake: number | null; endpoint: string; down: number; up: number }
 export interface RemoteState { installed: boolean; active: boolean; port: number; endpoint: string; wan_ip: string; public_ip: boolean | null; peers: RemotePeer[] }
 export interface RemoteNewPeer { id: string; name: string; config: string; qr: string }
+
+export interface SelfCheckItem { ok: boolean | null; title: string; detail: string }

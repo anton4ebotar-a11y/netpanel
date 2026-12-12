@@ -218,6 +218,14 @@ class MockBackend(Backend):
             ],
         }
 
+    async def zapret_selfcheck(self, expected: dict[str, int]) -> list[dict]:
+        n = sum(expected.values())
+        return [{"ok": True, "title": "Служба zapret2", "detail": "запущена"},
+                {"ok": True, "title": "Правила nftables", "detail": "очередь 200 на ppp0"},
+                {"ok": True, "title": "Конфиг", "detail": "профили NetPanel на месте"},
+                {"ok": n > 0, "title": "Домены в обходе", "detail": f"{n}" if n else "нет ни одного домена: zapret трогает только домены из списков"},
+                {"ok": True, "title": "Живой трафик", "detail": "счётчик очереди растёт"}]
+
     async def zapret_check(self) -> dict:
         await asyncio.sleep(.5)
         self._z["checked"] = time.time()

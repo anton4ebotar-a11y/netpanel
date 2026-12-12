@@ -12,7 +12,8 @@ _lock = threading.Lock()
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS routes(
   domain TEXT PRIMARY KEY, mode TEXT NOT NULL, target TEXT, dns TEXT,
-  source TEXT NOT NULL DEFAULT 'auto', note TEXT NOT NULL DEFAULT '', probe TEXT, updated_at REAL NOT NULL
+  source TEXT NOT NULL DEFAULT 'auto', note TEXT NOT NULL DEFAULT '', probe TEXT, updated_at REAL NOT NULL,
+  expires_at REAL, prev TEXT
 );
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);
@@ -26,6 +27,10 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         with _lock:
             self.conn.executescript(SCHEMA)
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(routes)")}
+            for col, typ in (("expires_at", "REAL"), ("prev", "TEXT")):  # база от старых версий
+                if col not in cols:
+                    self.conn.execute(f"ALTER TABLE routes ADD COLUMN {col} {typ}")
             self.conn.commit()
 
     @staticmethod
@@ -34,6 +39,7 @@ class Store:
             domain=r["domain"], mode=r["mode"], target=r["target"], dns=r["dns"],
             source=r["source"], note=r["note"], updated_at=r["updated_at"],
             probe=Probe(**json.loads(r["probe"])) if r["probe"] else None,
+            expires_at=r["expires_at"], prev=json.loads(r["prev"]) if r["prev"] else None,
         )
 
     def list(self, q: str = "", mode: Optional[str] = None) -> list[Route]:
@@ -57,11 +63,13 @@ class Store:
         route.updated_at = time.time()
         with _lock:
             self.conn.execute(
-                "INSERT INTO routes(domain,mode,target,dns,source,note,probe,updated_at) VALUES(?,?,?,?,?,?,?,?) "
+                "INSERT INTO routes(domain,mode,target,dns,source,note,probe,updated_at,expires_at,prev) VALUES(?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(domain) DO UPDATE SET mode=excluded.mode,target=excluded.target,dns=excluded.dns,"
-                "source=excluded.source,note=excluded.note,probe=excluded.probe,updated_at=excluded.updated_at",
+                "source=excluded.source,note=excluded.note,probe=excluded.probe,updated_at=excluded.updated_at,"
+                "expires_at=excluded.expires_at,prev=excluded.prev",
                 (route.domain, route.mode, route.target, route.dns, route.source, route.note,
-                 route.probe.model_dump_json() if route.probe else None, route.updated_at),
+                 route.probe.model_dump_json() if route.probe else None, route.updated_at,
+                 route.expires_at, json.dumps(route.prev) if route.prev else None),
             )
             self.conn.commit()
         return route

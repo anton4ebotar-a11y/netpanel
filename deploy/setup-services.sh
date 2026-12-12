@@ -22,7 +22,7 @@ fi
 TMP=$(mktemp)
 {
   echo "# NetPanel: только управление службами обхода и чтение счётчиков, ничего больше"
-  echo "netpanel ALL=(root) NOPASSWD: $NFT -j list table inet netpanel_acct, /usr/bin/cat /proc/net/nf_conntrack"
+  echo "netpanel ALL=(root) NOPASSWD: $NFT -j list table inet netpanel_acct, $NFT list table inet zapret2, /usr/bin/cat /proc/net/nf_conntrack"
   for u in zapret2 sing-box; do
     echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
   done

@@ -19,7 +19,7 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, NameIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
 from . import vpn as vpnlib
 from . import wgserver as wg
 from .render import render_all
@@ -79,6 +79,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         while True:
             with contextlib.suppress(Exception):
                 await enforce()
+            with contextlib.suppress(Exception):
+                await expire_routes()
             await asyncio.sleep(max(0.05, s.watch_interval))
 
     async def update_checker():
@@ -201,6 +203,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "dns_errors": sum(q.status in ("servfail", "timeout", "nxdomain") for q in log),
                 "dns_total": len(log), "mode": get_mode()}
 
+    # ---- временные правила ----
+    def temp_fields(old: Route | None, minutes: int | None) -> tuple[float | None, dict | None]:
+        """(expires_at, prev) для правила. Постоянное правило — (None, None); временное запоминает, что было до него."""
+        if not minutes:
+            return None, None
+        if old is None:
+            return time.time() + minutes * 60, None
+        if old.expires_at:  # продлеваем временное: исходное состояние уже запомнено
+            return time.time() + minutes * 60, old.prev
+        return time.time() + minutes * 60, {"mode": old.mode, "target": old.target}
+
+    async def expire_routes() -> int:
+        now, changed = time.time(), 0
+        for r in store.list():
+            if r.expires_at and r.expires_at <= now:
+                if r.prev and r.prev.get("mode"):
+                    store.upsert(Route(domain=r.domain, mode=r.prev["mode"], target=r.prev.get("target"), dns=r.dns,
+                                       source="manual", note=r.note, probe=r.probe))
+                else:
+                    store.delete(r.domain)
+                store.add_event("route", f"{r.domain}: временное правило закончилось")
+                changed += 1
+        if changed:
+            await do_apply(quiet=True)
+        return changed
+
     # ---- домены ----
     @app.get("/api/routes", dependencies=A)
     def routes(q: str = "", mode: str | None = None):
@@ -219,9 +247,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "unknown dns upstream")
         old = store.get(domain)
         target = body.target if body.mode in ("zapret", "vpn") else None
-        r = store.upsert(Route(domain=domain, mode=body.mode, target=target, dns=body.dns,
-                               source="manual", note=body.note, probe=old.probe if old else None))
-        store.add_event("route", f"{domain} → {body.mode}{':' + target if target else ''}")
+        exp, prev = temp_fields(old, body.minutes)
+        r = store.upsert(Route(domain=domain, mode=body.mode, target=target, dns=body.dns, source="manual", note=body.note,
+                               probe=old.probe if old else None, expires_at=exp, prev=prev))
+        store.add_event("route", f"{domain} → {body.mode}{':' + target if target else ''}" + (f" на {body.minutes} мин" if body.minutes else ""))
         return r
 
     @app.put("/api/routes/{domain}/dns", dependencies=A)
@@ -530,6 +559,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             p["domains"] = cnt.get(p["name"], 0)
         return info
 
+    @app.post("/api/zapret/selfcheck", dependencies=A)
+    async def zapret_selfcheck():
+        """Пошаговая проверка, почему zapret может «не работать»: служба, правила nft, конфиг, списки, живой трафик."""
+        rs = [r for r in store.list() if r.mode == "zapret"]
+        return {"checks": await backend.zapret_selfcheck(dict(Counter(r.target for r in rs)))}
+
     @app.post("/api/zapret/check", dependencies=A)
     async def zapret_check():
         r = await backend.zapret_check()
@@ -624,7 +659,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     tune_lock = asyncio.Lock()
 
     @app.post("/api/routes/{domain}/autotune", dependencies=A)
-    async def autotune(domain: str):
+    async def autotune(domain: str, body: AutotuneIn | None = None):
         """Находит стратегию, при которой сайт реально открывается (включая проверку 32 КБ).
         Сначала без обхода, затем стратегии по очереди; сначала те, что чаще срабатывали."""
         domain = domain.lower().strip()
@@ -637,13 +672,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, "Подбор уже идёт, дождитесь окончания")
         async with tune_lock:
             orig = store.get(domain)
+            exp, prev = temp_fields(orig, body.minutes if body else None)
             scores = store.get_setting("zapret_scores", {})
             order = sorted(profiles, key=lambda p: (-scores.get(p, 0), profiles.index(p)))
             trace: list[dict] = []
 
             async def attempt(mode: str, target: str | None):
                 store.upsert(Route(domain=domain, mode=mode, target=target, dns=orig.dns if orig else None,
-                                   source=orig.source if orig else "manual", note=orig.note if orig else ""))
+                                   source=orig.source if orig else "manual", note=orig.note if orig else "",
+                                   expires_at=exp if mode == "zapret" else None, prev=prev if mode == "zapret" else None))
                 await do_apply(quiet=True)
                 await asyncio.sleep(s.tune_settle)
                 pr = await backend.probe(domain)
