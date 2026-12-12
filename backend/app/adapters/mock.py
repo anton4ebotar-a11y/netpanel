@@ -122,6 +122,12 @@ class MockBackend(Backend):
     async def wan_ip(self) -> str:
         return "95.24.10.20"
 
+    async def zapret_calls(self) -> str | None:
+        return getattr(self, "_calls", None)
+
+    async def zapret_set_calls(self, strategy: str | None) -> None:
+        self._calls = strategy
+
     async def tgws_state(self) -> dict:
         s = getattr(self, "_tgws", {"running": False, "env": {}})
         return {"installed": True, "running": s["running"], "ifaces": ["br-lan", "wg0"],

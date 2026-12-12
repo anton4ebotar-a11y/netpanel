@@ -29,21 +29,54 @@ def load_catalog(path: str | os.PathLike | None = None) -> list[dict]:
     return items
 
 
+def load_calls(path: str | os.PathLike | None = None) -> list[dict]:
+    """Стратегии для звонков (UDP/STUN): отдельный профиль без доменов, переключается помощником zapret-calls.sh."""
+    p = Path(path) if path else Path(RELEASE_ROOT) / "deploy" / "zapret2" / "calls.json"
+    items = json.loads(p.read_text(encoding="utf-8"))
+    if not all(x["id"].isalnum() for x in items):
+        raise ValueError("calls.json: id только из букв/цифр")
+    return items
+
+
+CALLS_MARK = "# netpanel-calls:"
+CALLS_UDP_PORTS = "443,596-599,1024-65535"  # куда смотрит nfqws2 (первые пакеты потока, см. NFQWS2_UDP_PKT_OUT)
+
+
+def calls_state(config_text: str) -> str | None:
+    """Какая стратегия звонков записана в конфиге (None — выключено)."""
+    for ln in config_text.splitlines():
+        if ln.startswith(CALLS_MARK):
+            v = ln[len(CALLS_MARK):].strip()
+            return v if v and v != "off" else None
+    return None
+
+
 def list_path(ipset_dir: str, sid: str) -> str:
     return f"{ipset_dir}/hostlist-{sid}.txt"
 
 
-def render_nfqws2_opt(catalog: list[dict], ipset_dir: str) -> str:
+def render_nfqws2_opt(catalog: list[dict], ipset_dir: str, calls_args: str | None = None) -> str:
     """Профили: по одному на стратегию для TLS(443), общий для HTTP(80) и QUIC(443)."""
     lines = [f"--filter-tcp=443 --filter-l7=tls --hostlist={list_path(ipset_dir, s['id'])} {s['args']} --new" for s in catalog]
     lines.append(f"--filter-tcp=80 --filter-l7=http --hostlist={list_path(ipset_dir, 'all')} {HTTP_ARGS} --new")
     lines.append(f"--filter-udp=443 --filter-l7=quic --hostlist={list_path(ipset_dir, 'all')} {QUIC_ARGS}")
+    if calls_args:  # звонки: любой STUN/WireGuard/Discord-голос на любом UDP-порту, без привязки к домену
+        lines[-1] += " --new"
+        lines.append(f"--filter-udp=1-65535 --filter-l7=stun,discord,wireguard {calls_args}")
     return "\n" + "\n".join(lines) + "\n"
 
 
-def render_config(config_default: str, catalog: list[dict], ipset_dir: str, wan_iface: str = "ppp0") -> str:
+def render_config(config_default: str, catalog: list[dict], ipset_dir: str, wan_iface: str = "ppp0", calls: str | None = None,
+                  calls_catalog: list[dict] | None = None) -> str:
     """Полный config: заводской config.default + наши переопределения в конце (в sh побеждает последнее присваивание)."""
+    calls_args = None
+    if calls:
+        calls_args = next((c["args"] for c in (calls_catalog if calls_catalog is not None else load_calls()) if c["id"] == calls), None)
+        if calls_args is None:
+            raise ValueError(f"неизвестная стратегия звонков: {calls}")
+    udp_ports = f"NFQWS2_PORTS_UDP={CALLS_UDP_PORTS}\n" if calls_args else ""
     over = f"""
+{CALLS_MARK} {calls or "off"}
 # ---- NetPanel: переопределения (не править вручную, файл создаётся install-zapret2.sh) ----
 NFQWS2_ENABLE=1
 FWTYPE=nftables
@@ -51,7 +84,7 @@ IFACE_WAN={wan_iface}
 DISABLE_IPV6=1
 MODE_FILTER=none
 FLOWOFFLOAD=donttouch
-NFQWS2_OPT="{render_nfqws2_opt(catalog, ipset_dir)}"
+{udp_ports}NFQWS2_OPT="{render_nfqws2_opt(catalog, ipset_dir, calls_args)}"
 """
     return config_default.rstrip("\n") + "\n" + over
 
@@ -97,7 +130,13 @@ def main(argv: list[str]) -> int:
     cat = load_catalog()
     if argv[0] == "render-config":
         default = Path(base, "config.default").read_text(encoding="utf-8")
-        sys.stdout.write(render_config(default, cat, ipset, argv[2] if len(argv) > 2 else "ppp0"))
+        calls = os.environ.get("ZAPRET_CALLS")
+        if calls is None:  # переустановка не должна терять выбранную стратегию звонков
+            try:
+                calls = calls_state(Path(base, "config").read_text(encoding="utf-8"))
+            except OSError:
+                calls = None
+        sys.stdout.write(render_config(default, cat, ipset, argv[2] if len(argv) > 2 else "ppp0", None if calls in ("", "off") else calls))
     else:
         existing = {f"zapret/hostlist-{s['id']}.txt": "" for s in cat}
         for s in cat:  # не затираем уже назначенные домены при переустановке

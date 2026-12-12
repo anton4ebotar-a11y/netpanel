@@ -55,6 +55,13 @@ class Backend(ABC):
     async def wan_ip(self) -> str:
         return ""
 
+    # ---- звонки (UDP/STUN) через zapret ----
+    async def zapret_calls(self) -> str | None:
+        return None
+
+    async def zapret_set_calls(self, strategy: str | None) -> None:
+        raise NotAvailable("не поддерживается")
+
     # ---- Telegram через tg-ws-proxy (прозрачный режим) ----
     async def tgws_state(self) -> dict:
         """{installed, running, ifaces: [...], log}"""

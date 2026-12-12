@@ -242,3 +242,88 @@ def test_tgws_real(tmp_path, monkeypatch):
     monkeypatch.setattr(real.RealBackend, "TGWS_BIN", str(fake))
     r = asyncio.run(be.tgws_check({"TG_PORT": "1443"}))
     assert r["ok"] and r["output"] == "DC2 ok 1443 --transparent --check"
+
+
+def test_calls_api_mock(client):
+    r = client.get("/api/zapret/calls", headers=H).json()
+    assert r["active"] is None and [c["id"] for c in r["catalog"]][:2] == ["c1", "c2"]
+    assert client.put("/api/zapret/calls", headers=H, json={"strategy": "c2"}).json()["active"] == "c2"
+    assert client.put("/api/zapret/calls", headers=H, json={"strategy": "zz"}).status_code == 400
+    assert client.put("/api/zapret/calls", headers=H, json={"strategy": None}).json()["active"] is None
+
+
+def test_calls_config_and_real_adapter(tmp_path, monkeypatch):
+    import asyncio
+    from app.adapters import real
+    from app.config import Settings
+    from app.zapret2 import calls_state, load_calls, load_catalog, render_config
+    cat = load_catalog()
+    off = render_config("A=1\n", cat, "/z/ipset")
+    on = render_config("A=1\n", cat, "/z/ipset", calls="c3")
+    assert "--filter-l7=stun,discord,wireguard" not in off and "NFQWS2_PORTS_UDP=443,596" not in off
+    assert "--filter-l7=stun,discord,wireguard" in on and "repeats=6" in on and "NFQWS2_PORTS_UDP=443,596-599,1024-65535" in on
+    assert calls_state(off) is None and calls_state(on) == "c3"
+    assert on.count("--new") == off.count("--new") + 1
+    try:
+        render_config("A=1\n", cat, "/z/ipset", calls="nope")
+        assert False
+    except ValueError:
+        pass
+    z = tmp_path / "z"
+    (z / "binaries" / "my").mkdir(parents=True)
+    (z / "binaries" / "my" / "nfqws2").write_text("x")
+    (z / "config").write_text(on)
+    s = Settings(mode="real", token="t", db_path=str(tmp_path / "t.db"), out_dir=str(tmp_path / "o"), zapret_dir=str(z))
+    be = real.RealBackend(s)
+    assert asyncio.run(be.zapret_calls()) == "c3"
+    cmds = []
+
+    async def fake_run(*a, **k):
+        cmds.append(a)
+        return (1, "!! nfqws2 не запустился") if a[-1] == "c4" else (0, "")
+    monkeypatch.setattr(real, "_run", fake_run)
+    monkeypatch.setattr(real.RealBackend, "CALLS_HELPER", str(tmp_path / "nohelper"))
+    try:
+        asyncio.run(be.zapret_set_calls("c1"))
+        assert False
+    except real.NotAvailable as e:
+        assert "setup-services.sh" in str(e)
+    helper = tmp_path / "helper"
+    helper.write_text("x")
+    monkeypatch.setattr(real.RealBackend, "CALLS_HELPER", str(helper))
+    asyncio.run(be.zapret_set_calls("c1"))
+    asyncio.run(be.zapret_set_calls(None))
+    assert [c[3] for c in cmds] == ["c1", "off"] and cmds[0][:3] == ("sudo", "-n", str(helper))
+    try:
+        asyncio.run(be.zapret_set_calls("c4"))
+        assert False
+    except real.NotAvailable as e:
+        assert "не запустился" in str(e)
+    assert len(load_calls()) >= 4
+
+
+import os as _os
+import shutil as _sh
+import subprocess as _sp
+from pathlib import Path as _P
+
+_NFQ = _sh.which("nfqws2") or _os.getenv("NFQWS2_BIN") or "/tmp/zt/nfqws2"
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.skipif(not _P(_NFQ).exists() or not _P("/tmp/zt/lua").exists(), reason="нет собранного nfqws2")
+def test_every_calls_strategy_parses_with_real_nfqws2():
+    import tempfile
+    from app.zapret2 import load_calls, load_catalog, render_nfqws2_opt, write_lists
+    lua = _P("/tmp/zt/lua")
+    d = tempfile.mkdtemp(prefix="z2lists")
+    _os.chmod(d, 0o755)
+    write_lists(d, load_catalog(), {})
+    init = [f"--lua-init=@{lua}/{n}.lua" for n in ("zapret-lib", "zapret-antidpi", "zapret-auto")]
+    for c in load_calls():
+        opt = render_nfqws2_opt(load_catalog(), d, c["args"]).split()
+        r = _sp.run([_NFQ, "--dry-run", "--qnum=200", *init, *opt], capture_output=True, text=True, cwd=lua.parent)
+        assert r.returncode == 0, (c["id"], r.stdout + r.stderr)
+        assert f"we have {len(load_catalog()) + 3} user defined desync profile" in r.stdout, r.stdout

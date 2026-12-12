@@ -5,6 +5,8 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SC=$(command -v systemctl)
 install -m 755 -o root -g root "$HERE/netctl" /usr/local/bin/netctl
+mkdir -p /usr/local/lib/netpanel
+install -m 755 -o root -g root "$HERE/zapret-calls.sh" /usr/local/lib/netpanel/zapret-calls.sh
 # байты по соединениям в conntrack (вкладка «Соединения»)
 echo "net.netfilter.nf_conntrack_acct=1" > /etc/sysctl.d/90-netpanel.conf
 sysctl -q -p /etc/sysctl.d/90-netpanel.conf 2>/dev/null || true
@@ -27,6 +29,7 @@ TMP=$(mktemp)
     echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
   done
   echo "netpanel ALL=(root) NOPASSWD: $SC restart dnsmasq.service"
+  for c in off c1 c2 c3 c4 c5 c6 c7 c8 c9; do echo "netpanel ALL=(root) NOPASSWD: /usr/local/lib/netpanel/zapret-calls.sh $c"; done
   JC=$(command -v journalctl || echo /usr/bin/journalctl)
   echo "netpanel ALL=(root) NOPASSWD: $JC -u tg-ws-proxy.service -n 30 --no-pager -o cat"
   WG=$(command -v wg || echo /usr/bin/wg)

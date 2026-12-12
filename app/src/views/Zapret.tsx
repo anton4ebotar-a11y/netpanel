@@ -38,7 +38,9 @@ export default function Zapret({ api, opts, toast }: Ctx) {
   const temp = all.filter((r) => r.expires_at).length;
   const profiles = opts?.zapret_profiles ?? [];
 
-  const refresh = () => { reload(); reloadRoutes(); };
+  const [calls, , reloadCalls] = usePoll(() => api.calls(), 8000, [api]);
+  const [callSel, setCallSel] = useState<string | null>(null);
+  const refresh = () => { reload(); reloadRoutes(); reloadCalls(); };
   const guard = async (k: string, f: () => Promise<void>) => {
     setBusy(k);
     try { await f(); } catch (e) { toast(String((e as Error).message), true); } finally { setBusy(""); refresh(); }
@@ -116,6 +118,23 @@ export default function Zapret({ api, opts, toast }: Ctx) {
           ))}
         </div>
       )}
+
+      <h2 style={{ marginTop: 26 }}>Звонки (Telegram, WhatsApp, Discord)</h2>
+      <div className="card" style={{ padding: 14 }}>
+        <div className="flex wrap" style={{ gap: 10 }}>
+          <span className={`dot ${calls?.active ? "ok" : "bad"}`} /><b>{calls?.active ? `включено: ${calls.active}` : "выключено"}</b><div className="spacer" />
+          <select className="in" value={callSel ?? calls?.active ?? calls?.catalog[0]?.id ?? ""} onChange={(e) => setCallSel(e.target.value)} disabled={!calls}>
+            {calls?.catalog.map((c) => <option key={c.id} value={c.id}>{c.id}: {c.title}</option>)}
+          </select>
+          <button className="btn pri" disabled={!!busy || !calls} onClick={() => guard("calls", async () => {
+            const id = callSel ?? calls?.active ?? calls?.catalog[0]?.id ?? null; await api.setCalls(id); toast(`Звонки: ${id}. Позвоните и проверьте`); setCallSel(null);
+          })}>{busy === "calls" ? <Spinner /> : calls?.active ? "Применить" : "Включить"}</button>
+          {calls?.active && <button className="btn" disabled={!!busy} onClick={() => guard("calls", async () => { await api.setCalls(null); toast("Звонки через zapret выключены"); setCallSel(null); })}>Выключить</button>}
+        </div>
+        <div className="sub" style={{ marginTop: 8 }}>Звонки идут по UDP и не привязаны к домену, поэтому для них отдельный профиль: zapret подделывает пакеты STUN (начало звонка) на любом UDP-порту.
+          Применение перезапускает zapret на пару секунд. Попробуйте стратегии по очереди: после каждой совершите тестовый звонок в Telegram. Если ни одна не помогла, значит ваш провайдер блокирует иначе, и остаётся VPN.
+          Если после включения что-то перестало работать, нажмите «Выключить».</div>
+      </div>
 
       <h2 style={{ marginTop: 26 }}>Домены через zapret</h2>
       <div className="card" style={{ padding: 14 }}>

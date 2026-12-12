@@ -19,7 +19,7 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, TelegramIn, TgwsIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, CallsIn, TelegramIn, TgwsIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
 from . import vpn as vpnlib
 from . import telegram as tg
 from . import wgserver as wg
@@ -678,6 +678,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store.add_event("apply", f"Telegram через VPN: {'включён (' + body.group + ')' if body.enabled else 'выключен'}")
         res = await do_apply(quiet=True)
         return {**tg_state(), "note": res.get("note", "")}
+
+    # ---- звонки (UDP/STUN) через zapret ----
+    @app.get("/api/zapret/calls", dependencies=A)
+    async def calls_get():
+        from .zapret2 import load_calls
+        return {"active": await backend.zapret_calls(), "catalog": [{"id": c["id"], "title": c["title"]} for c in load_calls()]}
+
+    @app.put("/api/zapret/calls", dependencies=A)
+    async def calls_put(body: CallsIn):
+        from .zapret2 import load_calls
+        if body.strategy and body.strategy not in {c["id"] for c in load_calls()}:
+            raise HTTPException(400, "Неизвестная стратегия")
+        try:
+            await backend.zapret_set_calls(body.strategy)
+        except NotAvailable as e:
+            raise HTTPException(409, str(e))
+        store.add_event("apply", f"Звонки через zapret: {body.strategy or 'выключено'}")
+        return await calls_get()
 
     # ---- Telegram через tg-ws-proxy: прозрачный режим, настраивать Telegram на устройствах не нужно ----
     IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")

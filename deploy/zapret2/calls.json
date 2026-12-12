@@ -1,0 +1,10 @@
+[
+  {"id": "c1", "title": "STUN: fake ×2 (пример из документации zapret2)",
+   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2"},
+  {"id": "c2", "title": "STUN: fake ×4 с автоподбором TTL",
+   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=4:ip_autottl=-2,2-8"},
+  {"id": "c3", "title": "STUN: fake ×6",
+   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=6"},
+  {"id": "c4", "title": "STUN: fake ×2 с неверной контрольной суммой",
+   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2:badsum"}
+]

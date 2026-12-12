@@ -23,7 +23,7 @@ from urllib.parse import quote
 from ..vpn import CLASH_ADDR, TEST_URL, transport_label
 from ..conntrack import parse as conntrack_parse
 from ..dnslog import parse
-from ..zapret2 import PLACEHOLDER, load_catalog, write_lists
+from ..zapret2 import PLACEHOLDER, calls_state, load_catalog, write_lists
 from ..probe import deep_probe, smart_probe
 from ..models import Connection, Device, DnsConfig, DnsQuery, Node, Probe
 from .base import Backend, NotAvailable
@@ -201,6 +201,24 @@ class RealBackend(Backend):
     async def wan_ip(self) -> str:
         ip = (await self._wan()).get("ip", "")
         return "" if ip in ("—", None) else ip
+
+    # ---- звонки (UDP/STUN) ----
+    CALLS_HELPER = "/usr/local/lib/netpanel/zapret-calls.sh"
+
+    async def zapret_calls(self) -> str | None:
+        try:
+            return calls_state((self._zdir / "config").read_text(encoding="utf-8"))
+        except OSError:
+            return None
+
+    async def zapret_set_calls(self, strategy: str | None) -> None:
+        if not self._zapret_installed():
+            raise NotAvailable("zapret2 не установлен")
+        if not Path(self.CALLS_HELPER).exists():
+            raise NotAvailable("Нет помощника для звонков: sudo sh /opt/netpanel/current/deploy/setup-services.sh")
+        rc, out = await _run("sudo", "-n", self.CALLS_HELPER, strategy or "off", timeout=45)
+        if rc != 0:
+            raise NotAvailable(f"Не удалось применить: {out.strip()[-300:] or rc}")
 
     # ---- Telegram через tg-ws-proxy ----
     TGWS_BIN = "/usr/local/bin/tg-ws-proxy"

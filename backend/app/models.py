@@ -181,3 +181,7 @@ class TgwsIn(BaseModel):
     enabled: bool
     mode: Literal["ws", "cf"] = "ws"  # ws — WebSocket к серверам Telegram; cf — через Cloudflare-домены (если IP Telegram заблокированы)
     interfaces: str = Field("", max_length=120)  # через запятую; пусто = определить автоматически
+
+
+class CallsIn(BaseModel):
+    strategy: Optional[str] = Field(None, max_length=8)  # None — выключить

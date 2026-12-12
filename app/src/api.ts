@@ -1,5 +1,5 @@
 import type {
-  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, SelfCheckItem, TelegramState, TgwsState, RemoteState, RemoteNewPeer,
+  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, SelfCheckItem, TelegramState, TgwsState, CallsState, RemoteState, RemoteNewPeer,
 } from "./types";
 
 export interface Conf { url: string; token: string }
@@ -68,6 +68,8 @@ export class Api {
     this.req<Route>(`/api/routes/${encodeURIComponent(domain)}/dns`, { method: "PUT", body: JSON.stringify({ dns }) });
   delRoute = (d: string) => this.req(`/api/routes/${encodeURIComponent(d)}`, { method: "DELETE" });
   autotune = (d: string, minutes?: number | null) => this.post<AutotuneResult>(`/api/routes/${encodeURIComponent(d)}/autotune`, minutes ? { minutes } : undefined);
+  calls = () => this.req<CallsState>("/api/zapret/calls");
+  setCalls = (strategy: string | null) => this.req<CallsState>("/api/zapret/calls", { method: "PUT", body: JSON.stringify({ strategy }) });
   tgws = () => this.req<TgwsState>("/api/tgws");
   setTgws = (enabled: boolean, mode: "ws" | "cf", interfaces: string) => this.req<TgwsState>("/api/tgws", { method: "PUT", body: JSON.stringify({ enabled, mode, interfaces }) });
   tgwsCheck = () => this.post<{ ok: boolean; output: string }>("/api/tgws/check");
