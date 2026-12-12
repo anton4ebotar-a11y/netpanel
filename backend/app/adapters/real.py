@@ -10,6 +10,7 @@ import asyncio
 import json
 from collections import Counter
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -23,7 +24,7 @@ from ..vpn import CLASH_ADDR, TEST_URL, transport_label
 from ..conntrack import parse as conntrack_parse
 from ..dnslog import parse
 from ..zapret2 import PLACEHOLDER, load_catalog, write_lists
-from ..probe import deep_probe
+from ..probe import deep_probe, smart_probe
 from ..models import Connection, Device, DnsConfig, DnsQuery, Node, Probe
 from .base import Backend, NotAvailable
 
@@ -201,6 +202,72 @@ class RealBackend(Backend):
         ip = (await self._wan()).get("ip", "")
         return "" if ip in ("—", None) else ip
 
+    # ---- Telegram через tg-ws-proxy ----
+    TGWS_BIN = "/usr/local/bin/tg-ws-proxy"
+    TGWS_UNIT = "tg-ws-proxy.service"
+
+    @staticmethod
+    def _lan_ifaces_from(ip_json: str) -> list[str]:
+        """Интерфейсы с «домашним» IPv4-адресом (LAN, WireGuard), без WAN, loopback, контейнеров и аварийного порта."""
+        out: list[str] = []
+        try:
+            for d in json.loads(ip_json):
+                name = d.get("ifname", "")
+                if not name or name == "lo" or name.startswith(("ppp", "docker", "veth", "virbr", "tun", "tailscale")):
+                    continue
+                for a in d.get("addr_info", []):
+                    ip = a.get("local", "")
+                    if a.get("family") == "inet" and ip.startswith(("192.168.", "10.")) and not ip.startswith("192.168.99."):
+                        out.append(name)
+                        break
+        except (ValueError, TypeError, AttributeError):
+            return []
+        return out
+
+    async def tgws_state(self) -> dict:
+        installed = Path(self.TGWS_BIN).exists() and (await _run("systemctl", "cat", self.TGWS_UNIT))[0] == 0
+        running = installed and (await _run("systemctl", "is-active", self.TGWS_UNIT))[0] == 0
+        ifaces = self._lan_ifaces_from((await _run("ip", "-j", "-4", "addr"))[1])
+        log = ""
+        if installed:
+            rc, out = await _run("sudo", "-n", "journalctl", "-u", self.TGWS_UNIT, "-n", "30", "--no-pager", "-o", "cat", timeout=8)
+            log = out.strip()[-2500:] if rc == 0 else ""
+        return {"installed": installed, "running": running, "ifaces": ifaces, "log": log}
+
+    async def tgws_apply(self, enabled: bool, env: dict[str, str]) -> None:
+        if not Path(self.TGWS_BIN).exists() or (await _run("systemctl", "cat", self.TGWS_UNIT))[0] != 0:
+            raise NotAvailable("tg-ws-proxy не установлен: sudo sh /opt/netpanel/current/deploy/install-tgws.sh")
+        try:
+            _atomic(Path(self.s.tgws_env), "".join(f"{k}={v}\n" for k, v in sorted(env.items())), 0o600)
+        except OSError as e:
+            raise NotAvailable(f"Не удалось записать настройки tg-ws-proxy: {e}")
+        if enabled:
+            for args in (("enable", "--now"), ("restart",)):  # restart — чтобы подхватить новые настройки
+                rc, out = await _run("sudo", "-n", "systemctl", *args, self.TGWS_UNIT, timeout=30)
+                if rc != 0:
+                    raise NotAvailable(f"Не удалось запустить tg-ws-proxy: {out.strip()[-200:]}")
+        else:
+            rc, out = await _run("sudo", "-n", "systemctl", "disable", "--now", self.TGWS_UNIT, timeout=30)
+            if rc != 0:
+                raise NotAvailable(f"Не удалось остановить tg-ws-proxy: {out.strip()[-200:]}")
+
+    async def tgws_check(self, env: dict[str, str]) -> dict:
+        """Пробный запуск `tg-ws-proxy --transparent --check`: ничего не привязывает и не трогает файрвол."""
+        if not Path(self.TGWS_BIN).exists():
+            raise NotAvailable("tg-ws-proxy не установлен: sudo sh /opt/netpanel/current/deploy/install-tgws.sh")
+        e = {**os.environ, **env}
+        try:
+            p = await asyncio.create_subprocess_exec(self.TGWS_BIN, "--transparent", "--check", env=e,
+                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await asyncio.wait_for(p.communicate(), 75)
+        except asyncio.TimeoutError:
+            p.kill()
+            return {"ok": False, "output": "Проверка не уложилась в 75 секунд"}
+        except OSError as ex:
+            raise NotAvailable(f"Не удалось запустить проверку: {ex}")
+        text = re.sub(r"\x1b\[[0-9;]*m", "", out.decode(errors="replace"))
+        return {"ok": p.returncode == 0, "output": text.strip()[-2500:]}
+
     async def _wan(self) -> dict:
         rc, out = await _run("ip", "-j", "addr", "show", "ppp0")
         if rc == 0:
@@ -307,7 +374,7 @@ class RealBackend(Backend):
 
     # ---- проверки ----
     async def probe(self, domain: str) -> Probe:
-        r = await asyncio.to_thread(deep_probe, domain)
+        r = await asyncio.to_thread(smart_probe, domain)
         return Probe(ok=r.ok, ms=r.ms, method=r.method, at=time.time(), kb=r.kb, detail=r.detail)
 
     async def dns_test(self, cfg: DnsConfig) -> list[dict]:

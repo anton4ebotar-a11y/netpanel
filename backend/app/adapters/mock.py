@@ -122,6 +122,17 @@ class MockBackend(Backend):
     async def wan_ip(self) -> str:
         return "95.24.10.20"
 
+    async def tgws_state(self) -> dict:
+        s = getattr(self, "_tgws", {"running": False, "env": {}})
+        return {"installed": True, "running": s["running"], "ifaces": ["br-lan", "wg0"],
+                "log": "mock: tg-ws-proxy запущен" if s["running"] else ""}
+
+    async def tgws_apply(self, enabled: bool, env: dict[str, str]) -> None:
+        self._tgws = {"running": enabled, "env": env}
+
+    async def tgws_check(self, env: dict[str, str]) -> dict:
+        return {"ok": True, "output": "mock: DC2 ws ok 41 ms\nmock: DC4 ws ok 55 ms"}
+
     async def select_node(self, group: str, name: str) -> bool:
         return True
 

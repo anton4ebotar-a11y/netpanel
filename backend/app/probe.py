@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import errno
 import socket
 import ssl
+import struct
 import time
 from dataclasses import dataclass
 
@@ -22,14 +24,85 @@ class ProbeResult:
     method: str
 
 
+# У многих «корневых» доменов нет сайта (ytimg.com, googlevideo.com…) — для проверки берём настоящий хост того же сервиса.
+ALT_HOSTS = {
+    "ytimg.com": "i.ytimg.com", "googlevideo.com": "redirector.googlevideo.com", "ggpht.com": "yt3.ggpht.com",
+    "youtube.com": "www.youtube.com", "youtu.be": "www.youtube.com", "googleapis.com": "www.googleapis.com",
+    "gstatic.com": "www.gstatic.com", "telegram.org": "web.telegram.org", "t.me": "t.me",
+    "discord.com": "discord.com", "discord.gg": "discord.com", "discordapp.com": "cdn.discordapp.com",
+}
+
+
+def dns_a(host: str, server: str = "127.0.0.1", timeout: float = 2.5) -> list[str]:
+    """A-записи через конкретный DNS-сервер (dnsmasq роутера): так мы видим то же, что клиенты сети."""
+    qid = int(time.time() * 1000) & 0xFFFF
+    q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    for part in host.strip(".").split("."):
+        q += bytes([len(part)]) + part.encode("idna")
+    q += b"\x00" + struct.pack(">HH", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.sendto(q, (server, 53))
+        data = s.recv(4096)
+    if len(data) < 12 or struct.unpack(">H", data[:2])[0] != qid:
+        return []
+    an = struct.unpack(">H", data[6:8])[0]
+    def skip_name(pos: int) -> int:
+        while pos < len(data):
+            if data[pos] & 0xC0 == 0xC0:
+                return pos + 2
+            if data[pos] == 0:
+                return pos + 1
+            pos += data[pos] + 1
+        return pos
+    pos = skip_name(12) + 4  # вопрос: имя + тип + класс
+    out: list[str] = []
+    for _ in range(an):
+        if pos >= len(data):
+            break
+        pos = skip_name(pos)
+        if pos + 10 > len(data):
+            break
+        typ, _cls, _ttl, ln = struct.unpack(">HHIH", data[pos:pos + 10])
+        pos += 10
+        if typ == 1 and ln == 4:
+            out.append(".".join(str(b) for b in data[pos:pos + 4]))
+        pos += ln
+    return out
+
+
+def _err_name(e: OSError) -> str:
+    if isinstance(e, socket.timeout) or isinstance(e, TimeoutError):
+        return "таймаут"
+    return {errno.ECONNREFUSED: "отказ", errno.ENETUNREACH: "сеть недоступна", errno.EHOSTUNREACH: "хост недоступен",
+            errno.ECONNRESET: "сброс"}.get(e.errno, e.strerror or "ошибка")
+
+
+def resolve_v4(host: str, dns_server: str | None = "127.0.0.1") -> list[str]:
+    ips: list[str] = []
+    if dns_server:
+        try:
+            ips += dns_a(host, dns_server)
+        except OSError:
+            pass
+    try:  # системный резолвер — запасной путь; только IPv4 (zapret IPv6 не обрабатывает)
+        for ai in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM):
+            if ai[4][0] not in ips:
+                ips.append(ai[4][0])
+    except OSError:
+        pass
+    return ips
+
+
 def deep_probe(host: str, port: int = 443, ctx: ssl.SSLContext | None = None,
-               connect_timeout: float = 5, stall_s: float = 4, path: str = "/") -> ProbeResult:
+               connect_timeout: float = 5, stall_s: float = 4, path: str = "/", ip: str | None = None) -> ProbeResult:
+    """ip — если задан, подключаемся именно к нему (SNI всё равно host)."""
     t0 = time.time()
     ctx = ctx or ssl.create_default_context()
     try:
-        raw = socket.create_connection((host, port), timeout=connect_timeout)
-    except OSError:
-        return ProbeResult(False, None, 0, "нет соединения", "tcp")
+        raw = socket.create_connection((ip or host, port), timeout=connect_timeout)
+    except OSError as e:
+        return ProbeResult(False, None, 0, f"нет соединения{f' с {ip}' if ip else ''} ({_err_name(e)})", "tcp")
     try:
         try:
             s = ctx.wrap_socket(raw, server_hostname=host)
@@ -66,3 +139,28 @@ def deep_probe(host: str, port: int = 443, ctx: ssl.SSLContext | None = None,
             raw.close()
         except OSError:
             pass
+
+
+def smart_probe(domain: str, dns_server: str | None = "127.0.0.1", max_ips: int = 3) -> ProbeResult:
+    """Проверка как у клиента сети: адреса берём у dnsmasq роутера, пробуем несколько IP и «настоящий» хост сервиса.
+    Успех любого варианта = сайт открывается (сайт/CDN может быть недоступен по одному IP, но это не блокировка)."""
+    hosts = [domain]
+    alt = ALT_HOSTS.get(domain) or (f"www.{domain}" if domain.count(".") == 1 else None)
+    if alt and alt != domain:
+        hosts.append(alt)
+    last: ProbeResult | None = None
+    for h in hosts:
+        ips = resolve_v4(h, dns_server)
+        if not ips:
+            last = last if last and last.method != "dns" else ProbeResult(False, None, 0, f"{h}: DNS не вернул IPv4-адрес", "dns")
+            continue
+        for ip in ips[:max_ips]:
+            r = deep_probe(h, ip=ip, connect_timeout=3.5)
+            if r.ok:
+                if h != domain:
+                    r.detail = (r.detail + "; " if r.detail else "") + f"проверено на {h}"
+                return r
+            last = r
+            if r.method != "tcp":  # TLS/данные: другой IP того же сервиса тот же результат не изменит
+                break
+    return last or ProbeResult(False, None, 0, "нет данных", "dns")

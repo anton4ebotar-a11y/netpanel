@@ -23,10 +23,12 @@ TMP=$(mktemp)
 {
   echo "# NetPanel: только управление службами обхода и чтение счётчиков, ничего больше"
   echo "netpanel ALL=(root) NOPASSWD: $NFT -j list table inet netpanel_acct, $NFT list table inet zapret2, /usr/bin/cat /proc/net/nf_conntrack"
-  for u in zapret2 sing-box; do
+  for u in zapret2 sing-box tg-ws-proxy; do
     echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
   done
   echo "netpanel ALL=(root) NOPASSWD: $SC restart dnsmasq.service"
+  JC=$(command -v journalctl || echo /usr/bin/journalctl)
+  echo "netpanel ALL=(root) NOPASSWD: $JC -u tg-ws-proxy.service -n 30 --no-pager -o cat"
   WG=$(command -v wg || echo /usr/bin/wg)
   echo "netpanel ALL=(root) NOPASSWD: $WG show wg0 dump, $SC reload netpanel-wg.service, $SC enable --now netpanel-wg.service, $SC disable --now netpanel-wg.service"
 } > "$TMP"

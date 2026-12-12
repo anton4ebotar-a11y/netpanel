@@ -121,3 +121,124 @@ def test_telegram_vpn(client):
     client.put("/api/telegram", headers=H, json={"enabled": False, "group": "auto"})
     cfg = __import__("json").load(open(__import__("os").path.join(client.app.state.settings.out_dir, "singbox", "config.json")))
     assert not [x for x in cfg["route"]["rules"] if "ip_cidr" in x]
+
+
+def test_dns_a_and_smart_probe(monkeypatch):
+    import socket
+    import struct
+    import threading
+    from app import probe
+
+    def fake_dns(sock):
+        data, addr = sock.recvfrom(512)
+        q = data[12:]
+        end = q.index(b"\x00") + 5
+        question = q[:end]
+        # CNAME-ссылка + две A-записи, имя через указатель 0xC00C
+        cname = b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, 2) + b"\xc0\x0c"
+        a1 = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([142, 250, 1, 2])
+        a2 = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([10, 0, 0, 7])
+        sock.sendto(data[:2] + b"\x81\x80" + struct.pack(">HHHH", 1, 3, 0, 0) + question + cname + a1 + a2, addr)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    threading.Thread(target=fake_dns, args=(srv,), daemon=True).start()
+    real_sock = socket.socket
+
+    class S(real_sock):  # подменяем порт 53 на тестовый
+        def sendto(self, data, addr):
+            return super().sendto(data, (addr[0], port))
+    monkeypatch.setattr(probe.socket, "socket", S)
+    assert probe.dns_a("youtube.com", "127.0.0.1") == ["142.250.1.2", "10.0.0.7"]
+    monkeypatch.setattr(probe.socket, "socket", real_sock)
+
+    # smart_probe: apex без сайта → берём «настоящий» хост; первый IP мёртв → пробуем следующий
+    calls = []
+
+    def fake_resolve(h, dns_server="127.0.0.1"):
+        return {"ytimg.com": [], "i.ytimg.com": ["1.1.1.1", "2.2.2.2"]}[h]
+
+    def fake_deep(host, port=443, ctx=None, connect_timeout=5, stall_s=4, path="/", ip=None):
+        calls.append((host, ip))
+        return probe.ProbeResult(ip == "2.2.2.2", 50, 40, "" if ip == "2.2.2.2" else f"нет соединения с {ip} (таймаут)", "tls+32k" if ip == "2.2.2.2" else "tcp")
+    monkeypatch.setattr(probe, "resolve_v4", fake_resolve)
+    monkeypatch.setattr(probe, "deep_probe", fake_deep)
+    r = probe.smart_probe("ytimg.com")
+    assert r.ok and calls == [("i.ytimg.com", "1.1.1.1"), ("i.ytimg.com", "2.2.2.2")] and "i.ytimg.com" in r.detail
+    # всё недоступно → понятная причина
+    monkeypatch.setattr(probe, "resolve_v4", lambda h, dns_server="127.0.0.1": [])
+    r = probe.smart_probe("nothing.example")
+    assert not r.ok and "DNS" in r.detail
+
+
+def test_tgws_api_mock(client):
+    r = client.get("/api/tgws", headers=H).json()
+    assert r["installed"] and not r["enabled"] and "br-lan" in r["detected"]
+    # включение с автоопределением интерфейсов, режим Cloudflare
+    r = client.put("/api/tgws", headers=H, json={"enabled": True, "mode": "cf"}).json()
+    assert r["enabled"] and r["running"] and r["mode"] == "cf"
+    env = client.app.state.backend._tgws["env"]
+    assert env["TG_TRANSPARENT"] == "true" and env["TG_TRANSPARENT_INTERFACE"] == "br-lan,wg0"
+    assert env["TG_DEFAULT_DOMAINS"] == "true" and env["TG_CF_PRIORITY"] == "true"
+    # режим ws — без Cloudflare
+    client.put("/api/tgws", headers=H, json={"enabled": True, "mode": "ws", "interfaces": "enp2s0"})
+    env = client.app.state.backend._tgws["env"]
+    assert env["TG_TRANSPARENT_INTERFACE"] == "enp2s0" and "TG_DEFAULT_DOMAINS" not in env
+    # плохое имя интерфейса
+    assert client.put("/api/tgws", headers=H, json={"enabled": True, "mode": "ws", "interfaces": "a;rm -rf"}).status_code == 400
+    assert client.post("/api/tgws/check", headers=H).json()["ok"] is True
+    # включение tg-ws-proxy выключает «Telegram через VPN»
+    client.put("/api/telegram", headers=H, json={"enabled": True, "group": "auto"})
+    r = client.put("/api/tgws", headers=H, json={"enabled": True, "mode": "ws"}).json()
+    assert "VPN" in r["note"] and client.get("/api/telegram", headers=H).json()["enabled"] is False
+    r = client.put("/api/tgws", headers=H, json={"enabled": False, "mode": "ws"}).json()
+    assert not r["enabled"] and not r["running"]
+
+
+def test_tgws_real(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from app.adapters import real
+    from app.config import Settings
+    s = Settings(mode="real", token="t", db_path=str(tmp_path / "t.db"), out_dir=str(tmp_path / "o"), tgws_env=str(tmp_path / "tgws.env"))
+    be = real.RealBackend(s)
+    ip = json.dumps([
+        {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"}]},
+        {"ifname": "ppp0", "addr_info": [{"family": "inet", "local": "95.1.2.3"}]},
+        {"ifname": "br-lan", "addr_info": [{"family": "inet", "local": "192.168.50.1"}]},
+        {"ifname": "enp3s0", "addr_info": [{"family": "inet", "local": "192.168.99.1"}]},
+        {"ifname": "wg0", "addr_info": [{"family": "inet", "local": "10.66.0.1"}]},
+        {"ifname": "docker0", "addr_info": [{"family": "inet", "local": "172.17.0.1"}]}])
+    assert be._lan_ifaces_from(ip) == ["br-lan", "wg0"] and be._lan_ifaces_from("мусор") == []
+    # не установлен → понятная ошибка с командой установки
+    try:
+        asyncio.run(be.tgws_apply(True, {"TG_TRANSPARENT": "true"}))
+        assert False
+    except real.NotAvailable as e:
+        assert "install-tgws.sh" in str(e)
+    # установлен: пишем env (0600) и запускаем enable --now, затем restart
+    binp = tmp_path / "tg-ws-proxy"
+    binp.write_text("x")
+    monkeypatch.setattr(real.RealBackend, "TGWS_BIN", str(binp))
+    cmds = []
+
+    async def fake_run(*a, **k):
+        cmds.append(a)
+        return 0, ""
+    monkeypatch.setattr(real, "_run", fake_run)
+    asyncio.run(be.tgws_apply(True, {"TG_TRANSPARENT": "true", "TG_PORT": "1443"}))
+    assert (tmp_path / "tgws.env").read_text() == "TG_PORT=1443\nTG_TRANSPARENT=true\n"
+    assert oct((tmp_path / "tgws.env").stat().st_mode & 0o777) == "0o600"
+    assert ("sudo", "-n", "systemctl", "enable", "--now", "tg-ws-proxy.service") in [c[:6] for c in cmds]
+    assert ("sudo", "-n", "systemctl", "restart", "tg-ws-proxy.service") in [c[:5] for c in cmds]
+    cmds.clear()
+    asyncio.run(be.tgws_apply(False, {}))
+    assert cmds[-1][:6] == ("sudo", "-n", "systemctl", "disable", "--now", "tg-ws-proxy.service")
+    # check: запускает бинарь с --transparent --check и срезает ANSI-цвета
+    fake = tmp_path / "fake.sh"
+    fake.write_text("#!/bin/sh\necho \"\x1b[32mDC2 ok $TG_PORT\x1b[0m $*\"\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(real.RealBackend, "TGWS_BIN", str(fake))
+    r = asyncio.run(be.tgws_check({"TG_PORT": "1443"}))
+    assert r["ok"] and r["output"] == "DC2 ok 1443 --transparent --check"

@@ -1,0 +1,24 @@
+[Unit]
+Description=tg-ws-proxy — Telegram через WebSocket, прозрачный режим (NetPanel)
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+User=tgws
+Group=tgws
+# настройки (интерфейсы, режим) пишет панель; читает systemd от root
+EnvironmentFile=/var/lib/netpanel/tgws.env
+ExecStart=/usr/local/bin/tg-ws-proxy
+# прозрачный режим сам создаёт свою таблицу nft (inet tg_ws_proxy_rs) и маршрут: нужен только CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+RuntimeDirectory=tg-ws-proxy-rs
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -70,3 +70,5 @@ export interface RemoteNewPeer { id: string; name: string; config: string; qr: s
 export interface SelfCheckItem { ok: boolean | null; title: string; detail: string }
 
 export interface TelegramState { enabled: boolean; group: string; groups: string[]; active: boolean; cidrs: string[]; domains: string[]; note?: string }
+
+export interface TgwsState { enabled: boolean; mode: "ws" | "cf"; interfaces: string; installed: boolean; running: boolean; detected: string[]; log: string; note: string }

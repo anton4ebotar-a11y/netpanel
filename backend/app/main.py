@@ -19,7 +19,7 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, TelegramIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, TelegramIn, TgwsIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
 from . import vpn as vpnlib
 from . import telegram as tg
 from . import wgserver as wg
@@ -678,6 +678,57 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store.add_event("apply", f"Telegram через VPN: {'включён (' + body.group + ')' if body.enabled else 'выключен'}")
         res = await do_apply(quiet=True)
         return {**tg_state(), "note": res.get("note", "")}
+
+    # ---- Telegram через tg-ws-proxy: прозрачный режим, настраивать Telegram на устройствах не нужно ----
+    IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+
+    def tgws_env(cfg: dict, ifaces: list[str]) -> dict[str, str]:
+        env = {"TG_TRANSPARENT": "true", "TG_TRANSPARENT_INTERFACE": ",".join(ifaces), "TG_PORT": "1443"}
+        if cfg.get("mode") == "cf":
+            env.update({"TG_DEFAULT_DOMAINS": "true", "TG_CF_PRIORITY": "true"})
+        return env
+
+    async def tgws_view(note: str = ""):
+        c = store.get_setting("tgws", {"enabled": False, "mode": "ws", "interfaces": ""})
+        st = await backend.tgws_state()
+        return {"enabled": bool(c.get("enabled")), "mode": c.get("mode", "ws"), "interfaces": c.get("interfaces", ""),
+                "installed": st["installed"], "running": st["running"], "detected": st["ifaces"], "log": st["log"], "note": note}
+
+    @app.get("/api/tgws", dependencies=A)
+    async def tgws_get():
+        return await tgws_view()
+
+    @app.put("/api/tgws", dependencies=A)
+    async def tgws_put(body: TgwsIn):
+        names = [x.strip() for x in body.interfaces.split(",") if x.strip()]
+        if not all(IFACE_RE.match(x) for x in names):
+            raise HTTPException(400, "Имя интерфейса: буквы, цифры, . _ : - (до 15 символов)")
+        ifaces = names or (await backend.tgws_state())["ifaces"]
+        if body.enabled and not ifaces:
+            raise HTTPException(400, "Не удалось определить LAN-интерфейс: впишите его имя (например br-lan или enp2s0)")
+        cfg = {"enabled": body.enabled, "mode": body.mode, "interfaces": ",".join(names)}
+        try:
+            await backend.tgws_apply(body.enabled, tgws_env(cfg, ifaces))
+        except NotAvailable as e:
+            raise HTTPException(409, str(e))
+        store.set_setting("tgws", cfg)
+        note = ""
+        tgv = store.get_setting("telegram", {})
+        if body.enabled and tgv.get("enabled"):  # два перехвата Telegram одновременно не нужны
+            store.set_setting("telegram", {**tgv, "enabled": False})
+            await do_apply(quiet=True)
+            note = "Режим «Telegram через VPN» выключен: теперь Telegram идёт через tg-ws-proxy"
+        store.add_event("apply", f"tg-ws-proxy: {'включён (' + body.mode + ')' if body.enabled else 'выключен'}")
+        return await tgws_view(note)
+
+    @app.post("/api/tgws/check", dependencies=A)
+    async def tgws_check():
+        c = store.get_setting("tgws", {"enabled": False, "mode": "ws", "interfaces": ""})
+        ifaces = [x for x in c.get("interfaces", "").split(",") if x] or (await backend.tgws_state())["ifaces"] or ["br-lan"]
+        try:
+            return await backend.tgws_check(tgws_env(c, ifaces))
+        except NotAvailable as e:
+            raise HTTPException(409, str(e))
 
     @app.post("/api/apply", dependencies=A)
     async def apply():

@@ -178,3 +178,11 @@ Workflow `.github/workflows/release.yml` проверит, что тег сов�
 - nft-набор `tg4` и правило TPROXY добавляет `deploy/vpn-net.sh`; sing-box маршрутизирует подсети правилом `ip_cidr`.
 - После обновления один раз: `sudo sh /opt/netpanel/current/deploy/install-singbox.sh` (обновляет vpn-net.sh и перезапускает sing-box).
 - Работает и для клиентов WireGuard-доступа. Zapret для Telegram по IP пока не используется.
+
+## 0.10 — Telegram через tg-ws-proxy, исправление проверок
+
+- **tg-ws-proxy** ([valnesfjord/tg-ws-proxy-rs](https://github.com/valnesfjord/tg-ws-proxy-rs)) в прозрачном режиме: роутер перехватывает TCP-соединения Telegram с устройств и проводит их через WebSocket (или Cloudflare). Прокси в приложении не нужен. Только сообщения и медиа, звонки (UDP) идут как обычно.
+  - Установка один раз: `sudo sh /opt/netpanel/current/deploy/install-tgws.sh` (скачивает релиз, проверяет SHA-256, создаёт пользователя `tgws` с единственным правом CAP_NET_ADMIN).
+  - Управление: «VPN-узлы» → «Telegram через tg-ws-proxy» (проверка маршрута, включение, выбор интерфейсов и режима). Включение выключает «Telegram через VPN».
+- **Проверки доменов** (`probe.py`): адреса берутся у dnsmasq роутера (как у клиентов сети), пробуются несколько IP и настоящий хост сервиса (`ytimg.com` → `i.ytimg.com`, `googlevideo.com` → `redirector.googlevideo.com`), причина сбоя показывает IP и тип ошибки.
+- После обновления один раз: `sudo sh /opt/netpanel/current/deploy/setup-services.sh` (права на службу и журнал).

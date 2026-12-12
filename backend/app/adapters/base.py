@@ -55,6 +55,17 @@ class Backend(ABC):
     async def wan_ip(self) -> str:
         return ""
 
+    # ---- Telegram через tg-ws-proxy (прозрачный режим) ----
+    async def tgws_state(self) -> dict:
+        """{installed, running, ifaces: [...], log}"""
+        return {"installed": False, "running": False, "ifaces": [], "log": ""}
+
+    async def tgws_apply(self, enabled: bool, env: dict[str, str]) -> None:
+        raise NotAvailable("не поддерживается")
+
+    async def tgws_check(self, env: dict[str, str]) -> dict:
+        raise NotAvailable("не поддерживается")
+
     def set_dns(self, cfg: DnsConfig) -> None:  # уведомление о новой конфигурации
         pass
 
