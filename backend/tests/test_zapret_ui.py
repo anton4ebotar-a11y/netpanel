@@ -99,3 +99,25 @@ def test_version_and_queue_parsing(tmp_path):
     from app.adapters.real import RealBackend
     assert RealBackend._clean_version("self-built version Dec 2 2026 04:24:46") == "сборка Dec 2 2026 04:24:46"
     assert RealBackend._clean_version("v1.2.3") == "v1.2.3" and RealBackend._clean_version("") is None
+
+
+def test_telegram_vpn(client):
+    import re
+    import subprocess
+    from app import telegram as tg
+    sh = open(__import__("os").path.join(__import__("os").path.dirname(__file__), "..", "..", "deploy", "vpn-net.sh")).read()
+    assert set(re.search(r"TG='([^']+)'", sh).group(1).replace(" ", "").split(",")) == set(tg.TG_CIDRS)
+    assert client.get("/api/telegram", headers=H).json()["enabled"] is False
+    # несуществующую группу включить нельзя
+    assert client.put("/api/telegram", headers=H, json={"enabled": True, "group": "нет-такой"}).status_code == 400
+    r = client.put("/api/telegram", headers=H, json={"enabled": True, "group": "auto"}).json()
+    assert r["active"] and "t.me" in r["domains"]
+    cfg = __import__("json").load(open(__import__("os").path.join(client.app.state.settings.out_dir, "singbox", "config.json")))
+    ip_rules = [x for x in cfg["route"]["rules"] if "ip_cidr" in x]
+    assert ip_rules and ip_rules[0]["outbound"] == "auto" and "149.154.160.0/20" in ip_rules[0]["ip_cidr"]
+    dm = open(__import__("os").path.join(client.app.state.settings.out_dir, "dnsmasq", "netpanel-vpn.conf")).read()
+    assert "nftset=/t.me/" in dm
+    # выключение убирает и правило, и домены
+    client.put("/api/telegram", headers=H, json={"enabled": False, "group": "auto"})
+    cfg = __import__("json").load(open(__import__("os").path.join(client.app.state.settings.out_dir, "singbox", "config.json")))
+    assert not [x for x in cfg["route"]["rules"] if "ip_cidr" in x]

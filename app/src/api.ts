@@ -1,5 +1,5 @@
 import type {
-  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, SelfCheckItem, RemoteState, RemoteNewPeer,
+  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, SelfCheckItem, TelegramState, RemoteState, RemoteNewPeer,
 } from "./types";
 
 export interface Conf { url: string; token: string }
@@ -68,6 +68,8 @@ export class Api {
     this.req<Route>(`/api/routes/${encodeURIComponent(domain)}/dns`, { method: "PUT", body: JSON.stringify({ dns }) });
   delRoute = (d: string) => this.req(`/api/routes/${encodeURIComponent(d)}`, { method: "DELETE" });
   autotune = (d: string, minutes?: number | null) => this.post<AutotuneResult>(`/api/routes/${encodeURIComponent(d)}/autotune`, minutes ? { minutes } : undefined);
+  telegram = () => this.req<TelegramState>("/api/telegram");
+  setTelegram = (enabled: boolean, group: string) => this.req<TelegramState>("/api/telegram", { method: "PUT", body: JSON.stringify({ enabled, group }) });
   zapretSelfcheck = () => this.post<{ checks: SelfCheckItem[] }>("/api/zapret/selfcheck");
   probe = (d: string) => this.post<Route>(`/api/routes/${encodeURIComponent(d)}/probe`);
 

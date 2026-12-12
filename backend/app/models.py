@@ -170,3 +170,8 @@ class RemotePeerPatch(BaseModel):
 
 class AutotuneIn(BaseModel):
     minutes: Optional[int] = Field(default=None, ge=1, le=10080)
+
+
+class TelegramIn(BaseModel):
+    enabled: bool
+    group: str = Field("auto", max_length=24)

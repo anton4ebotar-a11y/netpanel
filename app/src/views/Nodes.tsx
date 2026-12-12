@@ -14,6 +14,9 @@ export default function Nodes({ api, toast }: Ctx) {
     await run(async () => { const r = await api.importNodes(text, group.trim() || "main"); setText(""); toast(`Добавлено: ${r.added.join(", ")}${r.note ? ` · ${r.note}` : ""}`); });
     setBusy(false);
   };
+  const [tgs, , reloadTg] = usePoll(() => api.telegram(), 5000, [api]);
+  const [tgGroup, setTgGroup] = useState<string | null>(null);
+  const tg = async (en: boolean) => { try { const r = await api.setTelegram(en, tgGroup ?? tgs?.group ?? "auto"); toast(en ? "Telegram направлен через VPN" : "Telegram больше не идёт через VPN"); if (r.note) toast(r.note); reloadTg(); } catch (e) { toast(String((e as Error).message), true); } };
   const test = async () => { setBusy(true); await run(() => api.testNodes(), "Задержки обновлены"); setBusy(false); };
   return (
     <>
@@ -36,6 +39,18 @@ export default function Nodes({ api, toast }: Ctx) {
         {nodes && nodes.length === 0 && <div className="dim" style={{ padding: 16 }}>Узлов пока нет. Добавьте ссылку или конфиг ниже.</div>}
         {!nodes && (err ? <div className="dim" style={{ padding: 16 }}>{err}</div> : <Skeleton h={140} />)}
       </div></div>
+      <div className="card" style={{ marginTop: 16, padding: 16 }}>
+        <div className="flex wrap" style={{ gap: 10 }}>
+          <h3 style={{ margin: 0 }}>Telegram через VPN</h3><span className={`dot ${tgs?.active ? "ok" : "bad"}`} />
+          <span className="dim">{tgs?.active ? "включено" : "выключено"}</span><div className="spacer" />
+          <select className="in" value={tgGroup ?? tgs?.group ?? "auto"} onChange={(e) => setTgGroup(e.target.value)}>
+            {(tgs?.groups?.length ? tgs.groups : ["auto"]).map((g) => <option key={g} value={g}>{g === "auto" ? "auto (самый быстрый)" : g}</option>)}
+          </select>
+          <button className={`btn ${tgs?.enabled ? "" : "pri"}`} disabled={!tgs || (!tgs.enabled && !tgs.groups.length)} onClick={() => tg(!tgs?.enabled)}>{tgs?.enabled ? "Выключить" : "Включить"}</button>
+        </div>
+        <div className="sub" style={{ marginTop: 8 }}>Приложение Telegram подключается к серверам по IP, а не по домену, поэтому правила для доменов ему не помогают. Здесь через выбранный VPN-узел идут официальные подсети Telegram ({tgs?.cidrs.length ?? 9} шт.) и сайты t.me, telegram.org и др.
+          Работает для всех устройств за роутером и для подключённых по WireGuard. Нужен хотя бы один рабочий узел. После обновления один раз выполните на мини-ПК <span className="mono">sudo sh /opt/netpanel/current/deploy/install-singbox.sh</span>.</div>
+      </div>
       <div className="card" style={{ marginTop: 16, padding: 16 }}>
         <h3>Добавить узел</h3>
         <div className="sub" style={{ margin: "4px 0 10px" }}>Вставьте ссылку <b>vless://…</b> (tcp / ws / grpc / httpupgrade, TLS или Reality), <b>http(s)://</b> или <b>socks5://</b> прокси,

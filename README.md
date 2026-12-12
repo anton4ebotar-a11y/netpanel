@@ -171,3 +171,10 @@ Workflow `.github/workflows/release.yml` проверит, что тег сов�
 - Самопроверка: служба, nfqws2, правила nft, конфиг, списки доменов и живой тест — растёт ли счётчик пакетов очереди NFQUEUE.
 - Реальные аптайм, версия и счётчик пакетов через nfqws2.
 - После обновления один раз: `sudo sh /opt/netpanel/current/deploy/setup-services.sh` (sudoers для чтения таблицы zapret2).
+
+## 0.9 — Telegram через VPN
+
+Приложение Telegram ходит на IP дата-центров, а не на домены, поэтому правила по доменам ему не помогают. Вкладка «VPN-узлы» → «Telegram через VPN»: официальные подсети Telegram (IPv4) и домены t.me, telegram.org и др. идут через выбранную VPN-группу.
+- nft-набор `tg4` и правило TPROXY добавляет `deploy/vpn-net.sh`; sing-box маршрутизирует подсети правилом `ip_cidr`.
+- После обновления один раз: `sudo sh /opt/netpanel/current/deploy/install-singbox.sh` (обновляет vpn-net.sh и перезапускает sing-box).
+- Работает и для клиентов WireGuard-доступа. Zapret для Telegram по IP пока не используется.

@@ -68,3 +68,5 @@ export interface RemoteState { installed: boolean; active: boolean; port: number
 export interface RemoteNewPeer { id: string; name: string; config: string; qr: string }
 
 export interface SelfCheckItem { ok: boolean | null; title: string; detail: string }
+
+export interface TelegramState { enabled: boolean; group: string; groups: string[]; active: boolean; cidrs: string[]; domains: string[]; note?: string }

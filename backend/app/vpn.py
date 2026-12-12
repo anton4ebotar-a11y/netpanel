@@ -238,7 +238,8 @@ def groups_of(specs: list[dict]) -> list[str]:
     return ["auto"] + sorted({s["group"] for s in active if s["group"] != "auto"})
 
 
-def render_config(specs: list[dict], routes_groups: set[str], selected: dict[str, str], secret: str, ruleset_dir: str) -> dict:
+def render_config(specs: list[dict], routes_groups: set[str], selected: dict[str, str], secret: str, ruleset_dir: str,
+                  ip_route: tuple[str, list[str]] | None = None) -> dict:
     """Полный конфиг sing-box. routes_groups — группы, для которых есть VPN-правила (rule-set vpn-<группа>.json в ruleset_dir)."""
     active = [s for s in specs if s.get("enabled", True)]
     outs: list[dict] = [{"type": "direct", "tag": "direct"}]
@@ -260,6 +261,8 @@ def render_config(specs: list[dict], routes_groups: set[str], selected: dict[str
             sel = selected.get(g)
             outs.append({"type": "selector", "tag": g, "outbounds": members, "default": sel if sel in members else members[0]})
     rules: list[dict] = [{"action": "sniff"}]
+    if ip_route and ip_route[0] in groups_of(specs) and ip_route[1]:  # трафик без SNI (Telegram): маршрут по IP
+        rules.append({"ip_cidr": sorted(ip_route[1]), "action": "route", "outbound": ip_route[0]})
     rule_sets = []
     for g in sorted(routes_groups):
         if g in groups_of(specs):

@@ -19,8 +19,9 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, TelegramIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
 from . import vpn as vpnlib
+from . import telegram as tg
 from . import wgserver as wg
 from .render import render_all
 from .updater import UpdateError, Updater
@@ -628,14 +629,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pol = store.policies()
         direct = [d.ip for d in await backend.devices() if pol.get(d.mac) == "direct"]
         routes_now = store.list()
-        files = render_all(routes_now, dns_cfg(), direct, current_mode()["mode"])
         sp = specs()
+        tgc = store.get_setting("telegram", {"enabled": False, "group": "auto"})
+        ip_route = None
+        if tgc.get("enabled") and tgc.get("group") in vpnlib.groups_of(sp):
+            have = {r.domain for r in routes_now}
+            routes_now = routes_now + [Route(domain=d, mode="vpn", target=tgc["group"], source="auto", note="Telegram")
+                                       for d in tg.TG_DOMAINS if d not in have]
+            ip_route = (tgc["group"], tg.TG_CIDRS)
+        files = render_all(routes_now, dns_cfg(), direct, current_mode()["mode"])
         secret = store.get_setting("clash_secret")
         if not secret:
             secret = secrets.token_hex(16)
             store.set_setting("clash_secret", secret)
         used = {r.target for r in routes_now if r.mode == "vpn" and r.target}
-        cfg = vpnlib.render_config(sp, used, store.get_setting("vpn_selected", {}), secret, f"{s.singbox_dir}")
+        cfg = vpnlib.render_config(sp, used, store.get_setting("vpn_selected", {}), secret, f"{s.singbox_dir}", ip_route)
         files["singbox/config.json"] = json.dumps(cfg, indent=2, ensure_ascii=False)
         files["dnsmasq/netpanel-vpn.conf"] = vpnlib.render_dnsmasq(
             [r.domain for r in routes_now if r.mode == "vpn" and r.target in vpnlib.groups_of(sp) and "/" not in r.domain
@@ -650,6 +658,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not quiet:
             store.add_event("apply", f"Применено: {len(files)} файлов")
         return res
+
+    # ---- Telegram через VPN (по IP-подсетям + домены) ----
+    def tg_state():
+        c = store.get_setting("telegram", {"enabled": False, "group": "auto"})
+        groups = vpnlib.groups_of(specs())
+        return {"enabled": bool(c.get("enabled")), "group": c.get("group", "auto"), "groups": groups,
+                "active": bool(c.get("enabled")) and c.get("group") in groups, "cidrs": tg.TG_CIDRS, "domains": tg.TG_DOMAINS}
+
+    @app.get("/api/telegram", dependencies=A)
+    def telegram_get():
+        return tg_state()
+
+    @app.put("/api/telegram", dependencies=A)
+    async def telegram_put(body: TelegramIn):
+        if body.enabled and body.group not in vpnlib.groups_of(specs()):
+            raise HTTPException(400, "Сначала добавьте VPN-узел: без него Telegram некуда направить")
+        store.set_setting("telegram", {"enabled": body.enabled, "group": body.group})
+        store.add_event("apply", f"Telegram через VPN: {'включён (' + body.group + ')' if body.enabled else 'выключен'}")
+        res = await do_apply(quiet=True)
+        return {**tg_state(), "note": res.get("note", "")}
 
     @app.post("/api/apply", dependencies=A)
     async def apply():
