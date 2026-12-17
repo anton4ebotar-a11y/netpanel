@@ -24,6 +24,7 @@ class Route(BaseModel):
     updated_at: float = 0
     expires_at: Optional[float] = None  # временное правило: по истечении возвращается прежнее (prev) или удаляется
     prev: Optional[dict] = None  # {"mode","target"} — что было до временного правила
+    policy: Literal["soft", "strict"] = "soft"  # для VPN: strict — только узлы пула, soft — при отказе пула любой рабочий узел
 
 
 class RouteIn(BaseModel):
@@ -32,6 +33,7 @@ class RouteIn(BaseModel):
     dns: Optional[str] = None
     note: str = Field(default="", max_length=200)
     minutes: Optional[int] = Field(default=None, ge=1, le=10080)  # временное правило на N минут
+    policy: Literal["soft", "strict"] = "soft"
 
 
 class DnsIn(BaseModel):
@@ -49,6 +51,12 @@ class Node(BaseModel):
     latency_ms: Optional[int] = None
     selected: bool = False
     enabled: bool = True
+    sub: str = ""  # id подписки ("" — добавлен вручную)
+    state: str = "unknown"  # ok | ip_blocked | cut | down | unknown
+    ip_ok: Optional[bool] = None
+    kb: int = 0
+    detail: str = ""
+    tested_at: Optional[float] = None
 
 
 class NodeImport(BaseModel):
@@ -185,3 +193,31 @@ class TgwsIn(BaseModel):
 
 class CallsIn(BaseModel):
     strategy: Optional[str] = Field(None, max_length=8)  # None — выключить
+
+
+class SubIn(BaseModel):
+    url: str = Field(max_length=2000)
+    name: str = Field(default="", max_length=40)
+    interval_h: int = Field(default=12, ge=1, le=168)
+    exclude: str = Field(default="", max_length=200)
+
+
+class SubPatch(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=40)
+    url: Optional[str] = Field(default=None, max_length=2000)
+    interval_h: Optional[int] = Field(default=None, ge=1, le=168)
+    exclude: Optional[str] = Field(default=None, max_length=200)
+    enabled: Optional[bool] = None
+
+
+class PoolIn(BaseModel):
+    members: list[str] = Field(max_length=500)  # all | node:<id> | sub:<id> | group:<метка>
+    order: Literal["fastest", "ordered"] = "fastest"
+
+
+class TestIn(BaseModel):
+    ids: Optional[list[str]] = None  # None — все включённые узлы
+
+
+class VpnSettingsIn(BaseModel):
+    check_interval_min: int = Field(ge=2, le=1440)

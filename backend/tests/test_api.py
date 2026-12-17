@@ -46,8 +46,14 @@ def test_overview_nodes_dns_probe(client):
 
 def test_select_node(client):
     assert client.post("/api/nodes/finland/fi-ws/select", headers=H).status_code == 200
-    sel = [n for n in client.get("/api/nodes", headers=H).json() if n["selected"]]
-    assert [n["name"] for n in sel if n["group"] == "finland"] == ["fi-ws"]
+    st = client.get("/api/vpn", headers=H).json()
+    g = next(x for x in st["groups"] if x["tag"] == "finland")
+    assert g["active"] == "fi-ws" and g["pinned"] == "fi-ws"
+    assert next(n for n in st["nodes"] if n["name"] == "fi-ws")["selected"]
+    # снять закрепление — вернётся выбор по проверкам
+    assert client.delete("/api/vpn/pins/finland", headers=H).status_code == 200
+    g = next(x for x in client.get("/api/vpn", headers=H).json()["groups"] if x["tag"] == "finland")
+    assert g["pinned"] is None
     assert client.post("/api/nodes/zzz/fi-http/select", headers=H).status_code == 404
 
 

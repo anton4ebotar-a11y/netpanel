@@ -122,6 +122,41 @@ class MockBackend(Backend):
     async def wan_ip(self) -> str:
         return "95.24.10.20"
 
+    _chosen: dict = None  # тег группы → узел
+
+    async def vpn_status(self) -> dict:
+        return {"running": getattr(self, "_vpn_running", True), "chosen": dict(self._chosen or {})}
+
+    async def select_node(self, group: str, name: str) -> bool:
+        self._chosen = {**(self._chosen or {}), group: name}
+        return True
+
+    async def node_health(self, specs: list[dict], targets: list | None = None) -> dict[str, dict]:
+        """Имитация: по имени узла — «dead» → адрес заблокирован, «cut» → обрыв на 16–32 КБ, «down» → не отвечает."""
+        out = {}
+        for s in specs:
+            n = s["name"].lower()
+            ms = 30 + sum(map(ord, s["name"])) % 120
+            if "dead" in n:
+                out[s["id"]] = {"state": "ip_blocked", "ip_ok": False, "ip_ms": None, "ms": None, "kb": 0, "detail": "адрес узла недоступен: таймаут"}
+            elif "cut" in n:
+                out[s["id"]] = {"state": "cut", "ip_ok": True, "ip_ms": 20, "ms": ms, "kb": 16, "detail": "поток оборвался на 16 КБ (блок 16–32 КБ)"}
+            elif "down" in n:
+                out[s["id"]] = {"state": "down", "ip_ok": True, "ip_ms": 20, "ms": None, "kb": 0, "detail": "узел не отвечает"}
+            else:
+                out[s["id"]] = {"state": "ok", "ip_ok": None if s["protocol"] in ("wireguard", "hysteria2") else True, "ip_ms": 20, "ms": ms, "kb": 32, "detail": ""}
+        return out
+
+    sub_bodies: dict = {}  # url → тело (для тестов)
+
+    async def http_get(self, url: str, via_vpn: bool = False, timeout: float = 20) -> tuple[int, dict, bytes]:
+        if url in self.sub_bodies:
+            body = self.sub_bodies[url]
+            if isinstance(body, Exception):
+                raise body
+            return 200, {"subscription-userinfo": "upload=1; download=2; total=100; expire=2000000000"}, body
+        raise OSError("нет такой подписки в тестовом режиме")
+
     async def zapret_calls(self) -> str | None:
         return getattr(self, "_calls", None)
 
@@ -138,9 +173,6 @@ class MockBackend(Backend):
 
     async def tgws_check(self, env: dict[str, str]) -> dict:
         return {"ok": True, "output": "mock: DC2 ws ok 41 ms\nmock: DC4 ws ok 55 ms"}
-
-    async def select_node(self, group: str, name: str) -> bool:
-        return True
 
     async def connections(self) -> AsyncIterator[list[Connection]]:
         pool: list[Connection] = []

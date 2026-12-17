@@ -13,10 +13,10 @@ def test_temp_route_expires_and_restores(client):
     # временное поверх постоянного VPN-правила: запоминается прежнее
     client.put("/api/routes/keep.example.com", headers=H, json={"mode": "vpn", "target": "finland"})
     r2 = client.put("/api/routes/keep.example.com", headers=H, json={"mode": "zapret", "target": s2, "minutes": 5}).json()
-    assert r2["prev"] == {"mode": "vpn", "target": "finland"}
+    assert r2["prev"] == {"mode": "vpn", "target": "finland", "policy": "soft"}
     # продление не затирает прежнее
     r3 = client.put("/api/routes/keep.example.com", headers=H, json={"mode": "zapret", "target": s3, "minutes": 30}).json()
-    assert r3["prev"] == {"mode": "vpn", "target": "finland"}
+    assert r3["prev"] == {"mode": "vpn", "target": "finland", "policy": "soft"}
     # «истекло»: сдвигаем время вручную и ждём фоновую задачу (watch_interval мал в тестах) либо вызываем через API списка
     for d in ("test1.example.com", "keep.example.com"):
         r = st.get(d)

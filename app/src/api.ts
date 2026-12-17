@@ -1,5 +1,5 @@
 import type {
-  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, SelfCheckItem, TelegramState, TgwsState, CallsState, RemoteState, RemoteNewPeer,
+  Service, ServicesState, UpdateCheck, UpdateStatus, Conn, Device, DnsConfig, DnsQuery, DnsStats, DnsTest, EventT, Mode, ModeState, Node, Options, Overview, Route, System, Zapret, AutotuneResult, SelfCheckItem, TelegramState, TgwsState, CallsState, RemoteState, RemoteNewPeer, Policy, Sub, VpnState,
 } from "./types";
 
 export interface Conf { url: string; token: string }
@@ -62,7 +62,7 @@ export class Api {
   updateRollback = () => this.post<{ ok: boolean; version: string; restarting: boolean }>("/api/update/rollback");
 
   routes = (q = "", mode = "") => this.req<Route[]>(`/api/routes?q=${encodeURIComponent(q)}${mode ? `&mode=${mode}` : ""}`);
-  putRoute = (domain: string, body: { mode: Mode; target: string | null; dns: string | null; note: string; minutes?: number | null }) =>
+  putRoute = (domain: string, body: { mode: Mode; target: string | null; dns: string | null; note: string; minutes?: number | null; policy?: Policy }) =>
     this.req<Route>(`/api/routes/${encodeURIComponent(domain)}`, { method: "PUT", body: JSON.stringify(body) });
   putRouteDns = (domain: string, dns: string | null) =>
     this.req<Route>(`/api/routes/${encodeURIComponent(domain)}/dns`, { method: "PUT", body: JSON.stringify({ dns }) });
@@ -91,7 +91,18 @@ export class Api {
   patchNode = (id: string, body: { name?: string; group?: string; enabled?: boolean }) =>
     this.req(`/api/nodes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
   delNode = (id: string) => this.req(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" });
-  select = (g: string, n: string) => this.post(`/api/nodes/${g}/${n}/select`);
+  select = (g: string, n: string) => this.post(`/api/nodes/${encodeURIComponent(g)}/${encodeURIComponent(n)}/select`);
+  vpn = () => this.req<VpnState>("/api/vpn");
+  vpnTest = (ids?: string[]) => this.post<VpnState & { tested: number }>("/api/vpn/test", { ids: ids ?? null });
+  vpnSettings = (check_interval_min: number) => this.req("/api/vpn/settings", { method: "PUT", body: JSON.stringify({ check_interval_min }) });
+  unpin = (g: string) => this.req(`/api/vpn/pins/${encodeURIComponent(g)}`, { method: "DELETE" });
+  addSub = (body: { url: string; name: string; interval_h: number; exclude: string }) => this.post<{ added: number; removed: number; kept: number; skipped: number }>("/api/subs", body);
+  patchSub = (id: string, body: Partial<Pick<Sub, "name" | "url" | "interval_h" | "exclude" | "enabled">>) =>
+    this.req(`/api/subs/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+  refreshSub = (id: string) => this.post<{ ok: boolean; error?: string; added?: number; removed?: number; kept?: number; skipped?: number }>(`/api/subs/${id}/refresh`);
+  delSub = (id: string) => this.req(`/api/subs/${id}`, { method: "DELETE" });
+  putPool = (name: string, members: string[], order: "fastest" | "ordered") => this.req(`/api/pools/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({ members, order }) });
+  delPool = (name: string) => this.req(`/api/pools/${encodeURIComponent(name)}`, { method: "DELETE" });
 
   dnsConfig = () => this.req<DnsConfig>("/api/dns/config");
   putDnsConfig = (c: DnsConfig) => this.req<DnsConfig>("/api/dns/config", { method: "PUT", body: JSON.stringify(c) });

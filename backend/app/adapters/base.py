@@ -55,6 +55,18 @@ class Backend(ABC):
     async def wan_ip(self) -> str:
         return ""
 
+    # ---- VPN: состояние, проверки узлов, загрузка подписок ----
+    async def vpn_status(self) -> dict:
+        """{"running": bool, "chosen": {тег группы: имя активного узла}}"""
+        return {"running": False, "chosen": {}}
+
+    async def node_health(self, specs: list[dict], targets: list | None = None) -> dict[str, dict]:
+        """{id узла: {"state": ok|ip_blocked|cut|down|unknown, "ip_ok", "ip_ms", "ms", "kb", "detail"}}"""
+        raise NotAvailable("не поддерживается")
+
+    async def http_get(self, url: str, via_vpn: bool = False, timeout: float = 20) -> tuple[int, dict, bytes]:
+        raise NotAvailable("не поддерживается")
+
     # ---- звонки (UDP/STUN) через zapret ----
     async def zapret_calls(self) -> str | None:
         return None

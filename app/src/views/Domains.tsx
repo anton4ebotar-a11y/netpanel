@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import type { Ctx } from "../App";
 import { usePoll } from "../hooks";
 import { RouteChip } from "../Chip";
-import type { AutotuneResult, Mode, Route } from "../types";
+import type { AutotuneResult, Mode, Policy, Route } from "../types";
+import { Seg } from "../ui";
 import { MODE_RU } from "../util";
 
 export default function Domains({ api, opts, toast }: Ctx) {
@@ -61,11 +62,13 @@ function Editor({ api, opts, route, onClose, onDone, onErr }: {
   const [target, setTarget] = useState<string | null>(route?.target ?? null);
   const [dns, setDns] = useState<string | null>(route?.dns ?? null);
   const [note, setNote] = useState(route?.note ?? "");
-  const choices = mode === "zapret" ? opts.zapret_profiles : mode === "vpn" ? opts.vpn_groups : [];
+  const [policy, setPolicy] = useState<Policy>(route?.policy ?? "soft");
+  const choices = mode === "zapret" ? opts.zapret_profiles : mode === "vpn" ? [...opts.vpn_groups, ...(opts.vpn_nodes ?? []).map((n) => `node:${n.id}`)] : [];
+  const choiceLabel = (c: string) => c.startsWith("node:") ? `узел: ${opts.vpn_nodes?.find((n) => n.id === c.slice(5))?.name ?? c}` : c === "auto" ? "auto (все узлы, самый быстрый)" : c;
   const tgt = choices.includes(target ?? "") ? target : choices[0] ?? null;
 
   const save = async () => {
-    try { await api.putRoute(domain.trim().toLowerCase(), { mode, target: tgt, dns, note }); onDone("Сохранено — нажмите «Применить правила» на обзоре"); }
+    try { await api.putRoute(domain.trim().toLowerCase(), { mode, target: tgt, dns, note, policy }); onDone("Сохранено — нажмите «Применить правила» на обзоре"); }
     catch (e) { onErr(String((e as Error).message)); }
   };
   const del = async () => { try { await api.delRoute(domain); onDone("Правило удалено"); } catch (e) { onErr(String((e as Error).message)); } };
@@ -90,7 +93,12 @@ function Editor({ api, opts, route, onClose, onDone, onErr }: {
           <div className="seg">{opts.modes.map((m) => <button key={m} className={mode === m ? "on" : ""} onClick={() => setMode(m)}>{MODE_RU[m]}</button>)}</div></div>
         {choices.length > 0 && (
           <div className="field"><label>{mode === "zapret" ? "Профиль zapret" : "Группа VPN"}</label>
-            <select className="in" value={tgt ?? ""} onChange={(e) => setTarget(e.target.value)}>{choices.map((c) => <option key={c}>{c}</option>)}</select></div>
+            <select className="in" value={tgt ?? ""} onChange={(e) => setTarget(e.target.value)}>{choices.map((c) => <option key={c} value={c}>{mode === "vpn" ? choiceLabel(c) : c}</option>)}</select></div>
+        )}
+        {mode === "vpn" && choices.length > 0 && (
+          <div className="field"><label>Привязка к VPN</label>
+            <Seg value={policy} options={[["soft", "Мягкая"], ["strict", "Строгая"]]} onChange={setPolicy} />
+            <div className="dim" style={{ marginTop: 4 }}>{policy === "strict" ? "Только узлы выбранного пула. Если они недоступны — соединение блокируется, в другой VPN и напрямую не уходит." : "Сначала узлы выбранного пула; если они недоступны — любой другой рабочий VPN."}</div></div>
         )}
         <div className="field"><label>DNS-сервер для домена</label>
           <select className="in" value={dns ?? ""} onChange={(e) => setDns(e.target.value || null)}>

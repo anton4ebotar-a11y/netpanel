@@ -2,14 +2,21 @@ export type Mode = "direct" | "zapret" | "vpn" | "block";
 export interface Probe { ok: boolean; ms: number | null; method: string; at: number; kb?: number | null; detail?: string }
 export interface Service { id: "zapret" | "vpn"; title: string; unit: string; installed: boolean; enabled: boolean; active: boolean }
 export interface ServicesState { master_on: boolean; items: Service[] }
+export type Policy = "soft" | "strict";
 export interface Route {
   domain: string; mode: Mode; target: string | null; dns: string | null;
   source: "auto" | "manual"; note: string; probe: Probe | null; updated_at: number;
-  expires_at?: number | null; prev?: { mode: Mode; target: string | null } | null;
+  expires_at?: number | null; prev?: { mode: Mode; target: string | null; policy?: Policy } | null; policy?: Policy;
 }
-export interface Node { id: string; name: string; protocol: string; transport: string; server: string; group: string; alive: boolean; latency_ms: number | null; selected: boolean; enabled: boolean }
+export interface Node { id: string; name: string; protocol: string; transport: string; server: string; group: string; alive: boolean; latency_ms: number | null; selected: boolean; enabled: boolean;
+  sub: string; state: NodeState; ip_ok: boolean | null; kb: number; detail: string; tested_at: number | null }
+export type NodeState = "ok" | "ip_blocked" | "cut" | "down" | "unknown";
+export interface Sub { id: string; name: string; url: string; interval_h: number; exclude: string; enabled: boolean; updated_at: number; count: number; error: string; skipped: number; skipped_why?: string[]; userinfo?: { upload?: number; download?: number; total?: number; expire?: number } }
+export interface Pool { name: string; members: string[]; order: "fastest" | "ordered"; implicit: boolean; count: number; active: Record<string, string | null> }
+export interface VpnGroup { tag: string; target: string; policy: Policy; active: string | null; pinned: string | null; members: string[]; pref: string[] }
+export interface VpnState { running: boolean; interval_min: number; nodes: Node[]; subs: Sub[]; pools: Pool[]; groups: VpnGroup[] }
 export interface Conn { id: string; host: string; rule: string; chain: string; up: number; down: number; started: number; client: string }
-export interface Options { zapret_profiles: string[]; vpn_groups: string[]; dns_upstreams: string[]; modes: Mode[] }
+export interface Options { zapret_profiles: string[]; vpn_groups: string[]; vpn_nodes?: { id: string; name: string }[]; dns_upstreams: string[]; modes: Mode[] }
 
 export interface System {
   uptime_s: number;

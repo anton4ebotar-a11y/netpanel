@@ -94,15 +94,50 @@ def resolve_v4(host: str, dns_server: str | None = "127.0.0.1") -> list[str]:
     return ips
 
 
+class SocksError(OSError):
+    pass
+
+
+def socks5_connect(proxy: tuple[str, int], host: str, port: int, timeout: float = 8) -> socket.socket:
+    """TCP-соединение к host:port через SOCKS5 без авторизации (имя хоста резолвит прокси)."""
+    s = socket.create_connection(proxy, timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            raise SocksError("SOCKS5: прокси не принял метод без авторизации")
+        h = host.encode("idna")
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + struct.pack(">H", port))
+        hdr = s.recv(4)
+        if len(hdr) < 4 or hdr[0] != 5:
+            raise SocksError("SOCKS5: неверный ответ")
+        if hdr[1] != 0:
+            raise SocksError(f"узел не смог подключиться (код {hdr[1]})")
+        rest = {1: 4, 4: 16}.get(hdr[3])
+        if rest is None:
+            rest = s.recv(1)[0]
+        need = rest + 2
+        while need > 0:
+            chunk = s.recv(need)
+            if not chunk:
+                raise SocksError("SOCKS5: ответ оборван")
+            need -= len(chunk)
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
 def deep_probe(host: str, port: int = 443, ctx: ssl.SSLContext | None = None,
-               connect_timeout: float = 5, stall_s: float = 4, path: str = "/", ip: str | None = None) -> ProbeResult:
-    """ip — если задан, подключаемся именно к нему (SNI всё равно host)."""
+               connect_timeout: float = 5, stall_s: float = 4, path: str = "/", ip: str | None = None,
+               via_socks: tuple[str, int] | None = None) -> ProbeResult:
+    """ip — если задан, подключаемся именно к нему (SNI всё равно host). via_socks — через SOCKS5 (проверка узла VPN)."""
     t0 = time.time()
     ctx = ctx or ssl.create_default_context()
     try:
-        raw = socket.create_connection((ip or host, port), timeout=connect_timeout)
+        raw = socks5_connect(via_socks, host, port, connect_timeout) if via_socks else socket.create_connection((ip or host, port), timeout=connect_timeout)
     except OSError as e:
-        return ProbeResult(False, None, 0, f"нет соединения{f' с {ip}' if ip else ''} ({_err_name(e)})", "tcp")
+        return ProbeResult(False, None, 0, f"{'узел не отвечает' if via_socks else 'нет соединения'}{f' с {ip}' if ip else ''} ({_err_name(e) if not isinstance(e, SocksError) else e})", "tcp")
     try:
         try:
             s = ctx.wrap_socket(raw, server_hostname=host)
@@ -164,3 +199,43 @@ def smart_probe(domain: str, dns_server: str | None = "127.0.0.1", max_ips: int 
             if r.method != "tcp":  # TLS/данные: другой IP того же сервиса тот же результат не изменит
                 break
     return last or ProbeResult(False, None, 0, "нет данных", "dns")
+
+
+# ---- проверка VPN-узла ----
+DEFAULT_TEST_TARGETS = [("speed.cloudflare.com", "/__down?bytes=65536"), ("proof.ovh.net", "/files/1Mb.dat")]
+
+
+def tcp_check(server: str, port: int, dns_server: str | None = "127.0.0.1", timeout: float = 4) -> tuple[bool, int | None, str]:
+    """Достижим ли адрес узла с роутера напрямую (блокировка по IP/порту). (ok, мс, пояснение)"""
+    try:
+        ips = [server] if all(c.isdigit() or c == "." for c in server) else resolve_v4(server, dns_server)
+    except OSError:
+        ips = []
+    if not ips:
+        return False, None, "DNS не вернул адрес узла"
+    last = ""
+    for ip in ips[:3]:
+        t0 = time.time()
+        try:
+            socket.create_connection((ip, port), timeout=timeout).close()
+            return True, int((time.time() - t0) * 1000), ""
+        except OSError as e:
+            last = f"{ip}:{port} — {_err_name(e)}"
+    return False, None, last
+
+
+def tunnel_check(proxy: tuple[str, int], targets: list[tuple[str, str]] | None = None) -> dict:
+    """Скачиваем ≥32 КБ через узел (он уже выбран в selector «probe»). Возвращает {"state","ms","kb","detail"}:
+    ok — данные дошли; cut — рукопожатие прошло, но поток оборвался/застрял (блок на 16–32 КБ); down — узел не работает."""
+    last: ProbeResult | None = None
+    for host, path in targets or DEFAULT_TEST_TARGETS:
+        r = deep_probe(host, via_socks=proxy, path=path, connect_timeout=8, stall_s=5)
+        if r.ok:
+            return {"state": "ok", "ms": r.ms, "kb": r.kb, "detail": "" if r.method == "tls+32k" else r.detail}
+        last = r
+        if r.method == "tcp":  # узел не смог даже установить соединение — смысла пробовать другой хост мало, но один повтор делаем
+            continue
+    assert last is not None
+    if last.method == "tls+data" and last.kb >= 1:
+        return {"state": "cut", "ms": last.ms, "kb": last.kb, "detail": f"поток оборвался на {last.kb} КБ (блок 16–32 КБ)"}
+    return {"state": "down", "ms": None, "kb": last.kb, "detail": last.detail}

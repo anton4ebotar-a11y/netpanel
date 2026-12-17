@@ -7,6 +7,7 @@ import hmac
 import os
 import re
 import time
+from urllib.parse import urlsplit
 from collections import Counter, defaultdict
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -19,9 +20,10 @@ from .adapters.mock import MockBackend
 from .adapters.real import RealBackend
 from .config import Settings, get_settings
 from .db import Store
-from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, CallsIn, TelegramIn, TgwsIn, NodeImport, NodePatch, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
+from .models import DnsConfig, DnsIn, ModeIn, NameIn, AutotuneIn, CallsIn, TelegramIn, TgwsIn, Node, NodeImport, NodePatch, SubIn, SubPatch, PoolIn, TestIn, VpnSettingsIn, PolicyIn, RemoteConfigIn, RemotePeerIn, RemotePeerPatch, RemotePowerIn, Probe, Route, RouteIn, ServiceIn, default_dns
 from . import vpn as vpnlib
 from . import telegram as tg
+from . import subscriptions as subs_mod
 from . import wgserver as wg
 from .render import render_all
 from .updater import UpdateError, Updater
@@ -42,8 +44,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def specs() -> list[dict]:
         return store.get_setting("vpn_nodes", [])
 
+    def pools() -> list[dict]:
+        return store.get_setting("vpn_pools", [])
+
+    def subs() -> list[dict]:
+        return store.get_setting("vpn_subs", [])
+
+    def vpn_health() -> dict:
+        return store.get_setting("vpn_health", {})
+
     def vpn_groups() -> list[str]:
-        return vpnlib.groups_of(specs())
+        return vpnlib.pool_names(specs(), pools())
+
+    def valid_vpn_target(target: str | None) -> bool:
+        if not target:
+            return False
+        if target.startswith("node:"):
+            return any(x["id"] == target[5:] and x.get("enabled", True) for x in specs())
+        return target in vpn_groups()
+
+    def wanted_groups(routes: list[Route], extra: tuple[str, str] | None = None) -> set[tuple[str, str]]:
+        w = {(r.target, r.policy) for r in routes if r.mode == "vpn" and valid_vpn_target(r.target)}
+        w |= {(n, "soft") for n in vpn_groups()}
+        if extra:
+            w.add(extra)
+        return w
 
     def dns_cfg() -> DnsConfig:
         raw = store.get_setting("dns")
@@ -84,6 +109,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await expire_routes()
             await asyncio.sleep(max(0.05, s.watch_interval))
 
+    async def vpn_loop():
+        """Проверка узлов: полный цикл раз в vpn_check_min минут, активные узлы чаще; обновление подписок по расписанию."""
+        await asyncio.sleep(max(0.05, s.vpn_first_delay))
+        last_full = 0.0
+        while True:
+            with contextlib.suppress(Exception):
+                for sub in subs():
+                    if subs_mod.due(sub):
+                        await refresh_sub(sub)
+                        save_sub(sub)
+                        clean_pools()
+                        await do_apply(quiet=True)
+                if (await backend.vpn_status()).get("running"):
+                    every = max(2, store.get_setting("vpn_check_min", 20)) * 60
+                    if time.time() - last_full >= every:
+                        await run_health(None)
+                        last_full = time.time()
+                    else:  # между полными проверками — только активные узлы
+                        sel = set(store.get_setting("vpn_selected", {}).values())
+                        await run_health([x["id"] for x in specs() if x["name"] in sel])
+            await asyncio.sleep(max(0.05, s.vpn_loop_interval))
+
     async def update_checker():
         while updater.configured:
             with contextlib.suppress(Exception):
@@ -98,7 +145,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
-        tasks = [asyncio.create_task(f()) for f in (watcher, update_checker, healthy_later)]
+        tasks = [asyncio.create_task(f()) for f in (watcher, update_checker, healthy_later, vpn_loop)]
         try:
             yield
         finally:
@@ -130,7 +177,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/options", dependencies=A)
     def options():
-        return {"zapret_profiles": backend.zapret_profiles, "vpn_groups": vpn_groups(),
+        return {"zapret_profiles": backend.zapret_profiles, "vpn_groups": vpn_groups(), "vpn_nodes": [{"id": x["id"], "name": x["name"]} for x in specs() if x.get("enabled", True)],
                 "dns_upstreams": [u.name for u in dns_cfg().upstreams if u.enabled], "modes": ["direct", "zapret", "vpn", "block"]}
 
     # ---- режим «чистая сеть» ----
@@ -197,7 +244,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         by_mode = {m: 0 for m in ("direct", "zapret", "vpn", "block")}
         for r in routes:
             by_mode[r.mode] += 1
-        nodes = await backend.nodes(specs())
+        nodes = node_views(await backend.vpn_status())
         log = await backend.dns_log(500)
         return {"routes_total": len(routes), "by_mode": by_mode, "manual": sum(r.source == "manual" for r in routes),
                 "nodes_alive": sum(n.alive for n in nodes), "nodes_total": len(nodes),
@@ -213,7 +260,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return time.time() + minutes * 60, None
         if old.expires_at:  # продлеваем временное: исходное состояние уже запомнено
             return time.time() + minutes * 60, old.prev
-        return time.time() + minutes * 60, {"mode": old.mode, "target": old.target}
+        return time.time() + minutes * 60, {"mode": old.mode, "target": old.target, "policy": old.policy}
 
     async def expire_routes() -> int:
         now, changed = time.time(), 0
@@ -221,7 +268,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if r.expires_at and r.expires_at <= now:
                 if r.prev and r.prev.get("mode"):
                     store.upsert(Route(domain=r.domain, mode=r.prev["mode"], target=r.prev.get("target"), dns=r.dns,
-                                       source="manual", note=r.note, probe=r.probe))
+                                       source="manual", note=r.note, probe=r.probe, policy=r.prev.get("policy", "soft")))
                 else:
                     store.delete(r.domain)
                 store.add_event("route", f"{r.domain}: временное правило закончилось")
@@ -242,7 +289,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "bad domain")
         if body.mode == "zapret" and body.target not in backend.zapret_profiles:
             raise HTTPException(422, "unknown zapret profile")
-        if body.mode == "vpn" and body.target not in vpn_groups():
+        if body.mode == "vpn" and not valid_vpn_target(body.target):
             raise HTTPException(422, "unknown vpn group")
         if body.dns and body.dns not in [u.name for u in dns_cfg().upstreams]:
             raise HTTPException(422, "unknown dns upstream")
@@ -250,7 +297,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         target = body.target if body.mode in ("zapret", "vpn") else None
         exp, prev = temp_fields(old, body.minutes)
         r = store.upsert(Route(domain=domain, mode=body.mode, target=target, dns=body.dns, source="manual", note=body.note,
-                               probe=old.probe if old else None, expires_at=exp, prev=prev))
+                               probe=old.probe if old else None, expires_at=exp, prev=prev,
+                               policy=body.policy if body.mode == "vpn" else "soft"))
         store.add_event("route", f"{domain} → {body.mode}{':' + target if target else ''}" + (f" на {body.minutes} мин" if body.minutes else ""))
         return r
 
@@ -283,27 +331,133 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         r.probe = await backend.probe(r.domain)
         return store.upsert(r)
 
-    # ---- узлы ----
-    async def node_state():
-        res = await backend.nodes(specs())
-        sel = store.get_setting("vpn_selected", {})
-        for g in {n.group for n in res}:
-            members = [n for n in res if n.group == g]
-            if not any(n.selected for n in members):  # служба не сообщила выбор: берём сохранённый или первый
-                pick = next((n for n in members if n.name == sel.get(g)), members[0])
-                pick.selected = True
+    # ---- VPN: узлы, подписки, пулы, проверки ----
+    def node_views(status: dict) -> list[Node]:
+        h, active = vpn_health(), set(status.get("chosen", {}).values())
+        res = []
+        for sp in specs():
+            x = h.get(sp["id"], {})
+            on = sp.get("enabled", True)
+            res.append(Node(id=sp["id"], name=sp["name"], protocol=sp["protocol"], transport=vpnlib.transport_label(sp),
+                            server=f"{sp['server']}:{sp['port']}", group=sp.get("group", "main"), alive=on and x.get("state") == "ok",
+                            latency_ms=x.get("ms"), selected=sp["name"] in active, enabled=on, sub=sp.get("sub") or "",
+                            state=x.get("state", "unknown"), ip_ok=x.get("ip_ok"), kb=x.get("kb", 0), detail=x.get("detail", ""),
+                            tested_at=x.get("at")))
         return res
+
+    def plan(routes: list[Route] | None = None, extra: tuple[str, str] | None = None) -> list[dict]:
+        return vpnlib.plan_groups(specs(), pools(), wanted_groups(routes if routes is not None else store.list(), extra))
+
+    def health_by_name() -> dict[str, dict]:
+        h = vpn_health()
+        return {x["name"]: h.get(x["id"], {}) for x in specs()}
+
+    async def rebalance(groups: list[dict] | None = None, push: bool = True) -> int:
+        """Выбирает активный узел в каждой группе по результатам проверок и закреплениям; при необходимости переключает sing-box."""
+        groups = groups if groups is not None else plan()
+        hn, sel, pins = health_by_name(), store.get_setting("vpn_selected", {}), store.get_setting("vpn_pins", {})
+        changed = 0
+        for g in groups:
+            cur = sel.get(g["tag"])
+            pick = vpnlib.choose(g, hn, cur, pins.get(g["tag"]))
+            if pick != cur:
+                sel[g["tag"]] = pick
+                changed += 1
+                if cur:
+                    store.add_event("node", f"VPN «{g['tag']}»: {cur} → {pick}")
+                if push:
+                    await backend.select_node(g["tag"], pick)
+        if changed:
+            store.set_setting("vpn_selected", sel)
+        return changed
+
+    vpn_lock = asyncio.Lock()
+
+    async def run_health(ids: list[str] | None = None) -> dict:
+        async with vpn_lock:
+            todo = [x for x in specs() if x.get("enabled", True) and (ids is None or x["id"] in ids)]
+            if not todo:
+                return {}
+            res = await backend.node_health(todo, store.get_setting("vpn_test_targets"))
+            h, now = vpn_health(), time.time()
+            for x in todo:
+                new = res.get(x["id"])
+                if not new:
+                    continue
+                old = h.get(x["id"], {}).get("state")
+                h[x["id"]] = {**new, "at": now}
+                if old and old != new["state"] and "unknown" not in (old, new["state"]):
+                    store.add_event("node", f"{x['name']}: {STATE_RU.get(old, old)} → {STATE_RU.get(new['state'], new['state'])}")
+            live = {x["id"] for x in specs()}
+            store.set_setting("vpn_health", {k: v for k, v in h.items() if k in live})
+        await rebalance()
+        return res
+
+    STATE_RU = {"ok": "работает", "ip_blocked": "адрес заблокирован", "cut": "обрыв на 16–32 КБ", "down": "не отвечает", "unknown": "не проверен"}
+
+    async def refresh_sub(sub: dict) -> dict:
+        """Скачивает подписку и обновляет её узлы. Ошибка не стирает старые узлы."""
+        try:
+            body, info = await subs_mod.fetch(backend, sub["url"])
+            fresh, skipped = vpnlib.parse_subscription(body)
+        except vpnlib.VpnError as e:
+            sub["error"], sub["updated_at"] = str(e), time.time()
+            return {"ok": False, "error": str(e)}
+        merged, st = subs_mod.merge(specs(), sub, fresh)
+        store.set_setting("vpn_nodes", merged)
+        sub.update(error="", updated_at=time.time(), count=sum(1 for x in merged if x.get("sub") == sub["id"]), skipped=len(skipped),
+                   skipped_why=sorted(set(skipped))[:3], userinfo={k: v for k, v in info.items() if k != "interval_h"})
+        store.add_event("node", f"Подписка «{sub['name']}»: +{st['added']} −{st['removed']} (всего {sub['count']})")
+        return {"ok": True, **st, "skipped": len(skipped)}
+
+    def save_sub(sub: dict) -> None:
+        cur = [x for x in subs() if x["id"] != sub["id"]] + [sub]
+        store.set_setting("vpn_subs", sorted(cur, key=lambda x: x["name"].lower()))
+
+    def clean_pools() -> None:
+        """Убирает из пулов ссылки на удалённые узлы и подписки."""
+        ids, sids = {x["id"] for x in specs()}, {x["id"] for x in subs()}
+        out = []
+        for pl in pools():
+            keep = [m for m in pl["members"] if not ((m.startswith("node:") and m[5:] not in ids) or (m.startswith("sub:") and m[4:] not in sids))]
+            out.append({**pl, "members": keep})
+        store.set_setting("vpn_pools", out)
+
+    @app.get("/api/vpn", dependencies=A)
+    async def vpn_state():
+        status = await backend.vpn_status()
+        groups = plan()
+        sel, pins = store.get_setting("vpn_selected", {}), store.get_setting("vpn_pins", {})
+        ex = {p["name"]: p for p in pools()}
+        pl_out = []
+        for name in vpn_groups():
+            tokens, order = vpnlib.pool_def(name, pools())
+            pl_out.append({"name": name, "members": tokens, "order": order, "implicit": name not in ex,
+                           "count": len(vpnlib.resolve_members(tokens, specs())),
+                           "active": {g["policy"]: status.get("chosen", {}).get(g["tag"]) or sel.get(g["tag"]) for g in groups if g["target"] == name}})
+        return {"running": status.get("running", False), "interval_min": store.get_setting("vpn_check_min", 20),
+                "nodes": node_views(status), "subs": subs(), "pools": pl_out,
+                "groups": [{"tag": g["tag"], "target": g["target"], "policy": g["policy"], "active": status.get("chosen", {}).get(g["tag"]) or sel.get(g["tag"]),
+                            "pinned": pins.get(g["tag"]), "members": g["members"], "pref": g["pref"]} for g in groups]}
+
+    @app.post("/api/vpn/test", dependencies=A)
+    async def vpn_test(body: TestIn):
+        res = await run_health(body.ids)
+        return {"tested": len(res), **(await vpn_state())}
+
+    @app.put("/api/vpn/settings", dependencies=A)
+    def vpn_settings(body: VpnSettingsIn):
+        store.set_setting("vpn_check_min", body.check_interval_min)
+        return {"ok": True}
 
     @app.get("/api/nodes", dependencies=A)
     async def nodes():
-        return await node_state()
+        return node_views(await backend.vpn_status())
 
     @app.post("/api/nodes/test", dependencies=A)
     async def nodes_test():
-        probe = getattr(backend, "probe_nodes", None)
-        if probe:
-            await probe(specs())
-        return await node_state()
+        await run_health(None)
+        return node_views(await backend.vpn_status())
 
     @app.post("/api/nodes/import", dependencies=A)
     async def nodes_import(body: NodeImport):
@@ -320,11 +474,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 n["name"] = body.name.strip()[:40]
             base = (n["name"] or "node")[:40]
             name, i = base, 2
-            while name in names or name in ("direct", "auto") or name == body.group:
+            while name in names or name in vpnlib.RESERVED_NAMES or name == body.group:
                 name, i = f"{base} {i}", i + 1
             n["name"] = name
             names.add(name)
-            n.update(id=uuid.uuid4().hex[:8], group=body.group, enabled=True)
+            n.update(id=uuid.uuid4().hex[:8], group=body.group, enabled=True, sub=None)
             cur.append(n)
         store.set_setting("vpn_nodes", cur)
         store.add_event("node", f"Добавлено узлов: {len(new)} ({', '.join(n['name'] for n in new)})")
@@ -343,9 +497,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             n["group"] = body.group
         if body.name is not None and body.name.strip():
             nm = body.name.strip()
-            if nm != n["name"] and (nm in {x["name"] for x in cur} or nm in ("direct", "auto")):
+            if nm != n["name"] and (nm in {x["name"] for x in cur} or nm in vpnlib.RESERVED_NAMES):
                 raise HTTPException(409, "Такое имя уже есть")
             n["name"] = nm
+            n["name_custom"] = True
         if body.enabled is not None:
             n["enabled"] = body.enabled
         store.set_setting("vpn_nodes", cur)
@@ -359,20 +514,121 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not gone:
             raise HTTPException(404, "unknown node")
         store.set_setting("vpn_nodes", [x for x in cur if x["id"] != nid])
+        clean_pools()
         store.add_event("node", f"Узел удалён: {gone['name']}")
         await do_apply(quiet=True)
         return {"ok": True}
 
     @app.post("/api/nodes/{group}/{name}/select", dependencies=A)
     async def select(group: str, name: str):
-        sp = specs()
-        if not any(x["group"] == group and x["name"] == name for x in sp):
+        """Закрепить узел в группе (авто-выбор для этой группы отключается, пока не снять закрепление)."""
+        g = next((x for x in plan() if x["tag"] == group), None)
+        if not g or name not in g["members"]:
             raise HTTPException(404, "unknown node")
-        sel = store.get_setting("vpn_selected", {})
-        sel[group] = name
-        store.set_setting("vpn_selected", sel)
-        await backend.select_node(group, name)  # сразу, без перезагрузки конфига
-        store.add_event("node", f"Группа {group}: активен {name}")
+        pins = store.get_setting("vpn_pins", {})
+        pins[group] = name
+        store.set_setting("vpn_pins", pins)
+        await rebalance()
+        store.add_event("node", f"Группа {group}: закреплён {name}")
+        return {"ok": True}
+
+    @app.delete("/api/vpn/pins/{group}", dependencies=A)
+    async def unpin(group: str):
+        pins = store.get_setting("vpn_pins", {})
+        pins.pop(group, None)
+        store.set_setting("vpn_pins", pins)
+        await rebalance()
+        return {"ok": True}
+
+    # подписки
+    @app.post("/api/subs", dependencies=A)
+    async def subs_add(body: SubIn):
+        url = body.url.strip()
+        if not re.match(r"^https?://[^\s]+$", url):
+            raise HTTPException(422, "Нужна ссылка вида https://…")
+        if any(x["url"] == url for x in subs()):
+            raise HTTPException(409, "Такая подписка уже добавлена")
+        host = urlsplit(url).hostname or "подписка"
+        sub = {"id": uuid.uuid4().hex[:8], "name": body.name.strip() or host, "url": url, "interval_h": body.interval_h,
+               "exclude": body.exclude.strip(), "enabled": True, "updated_at": 0, "count": 0, "error": "", "skipped": 0}
+        try:
+            if body.exclude:
+                re.compile(body.exclude)
+        except re.error:
+            raise HTTPException(422, "Фильтр исключения: неверное регулярное выражение")
+        res = await refresh_sub(sub)
+        if not res["ok"]:
+            raise HTTPException(422, res["error"])
+        save_sub(sub)
+        await do_apply(quiet=True)
+        return {**res, "sub": sub}
+
+    @app.patch("/api/subs/{sid}", dependencies=A)
+    async def subs_patch(sid: str, body: SubPatch):
+        sub = next((x for x in subs() if x["id"] == sid), None)
+        if not sub:
+            raise HTTPException(404, "unknown subscription")
+        for k in ("name", "url", "interval_h", "exclude", "enabled"):
+            v = getattr(body, k)
+            if v is not None:
+                sub[k] = v.strip() if isinstance(v, str) else v
+        try:
+            re.compile(sub.get("exclude") or "")
+        except re.error:
+            raise HTTPException(422, "Фильтр исключения: неверное регулярное выражение")
+        save_sub(sub)
+        if not sub.get("enabled", True):  # выключенная подписка: её узлы не участвуют
+            store.set_setting("vpn_nodes", [{**x, "enabled": False} if x.get("sub") == sid else x for x in specs()])
+            await do_apply(quiet=True)
+        return {"ok": True}
+
+    @app.post("/api/subs/{sid}/refresh", dependencies=A)
+    async def subs_refresh(sid: str):
+        sub = next((x for x in subs() if x["id"] == sid), None)
+        if not sub:
+            raise HTTPException(404, "unknown subscription")
+        res = await refresh_sub(sub)
+        save_sub(sub)
+        clean_pools()
+        await do_apply(quiet=True)
+        return res
+
+    @app.delete("/api/subs/{sid}", dependencies=A)
+    async def subs_delete(sid: str):
+        sub = next((x for x in subs() if x["id"] == sid), None)
+        if not sub:
+            raise HTTPException(404, "unknown subscription")
+        store.set_setting("vpn_subs", [x for x in subs() if x["id"] != sid])
+        store.set_setting("vpn_nodes", [x for x in specs() if x.get("sub") != sid])
+        clean_pools()
+        store.add_event("node", f"Подписка «{sub['name']}» удалена вместе с узлами")
+        await do_apply(quiet=True)
+        return {"ok": True}
+
+    # пулы
+    @app.put("/api/pools/{name}", dependencies=A)
+    async def pools_put(name: str, body: PoolIn):
+        if not vpnlib.GROUP_RE.match(name) or name in vpnlib.RESERVED_NAMES:
+            raise HTTPException(422, "Имя пула: латиница, цифры, - и _, до 24 символов (auto и direct заняты)")
+        ids, sids = {x["id"] for x in specs()}, {x["id"] for x in subs()}
+        labels = {x.get("group", "main") for x in specs()}
+        for m in body.members:
+            ok = (m == "all") or (m.startswith("node:") and m[5:] in ids) or (m.startswith("sub:") and m[4:] in sids) or (m.startswith("group:") and m[6:] in labels)
+            if not ok:
+                raise HTTPException(422, f"Неизвестный участник пула: {m}")
+        store.set_setting("vpn_pools", [x for x in pools() if x["name"] != name] + [{"name": name, "members": body.members, "order": body.order}])
+        await do_apply(quiet=True)
+        return {"ok": True}
+
+    @app.delete("/api/pools/{name}", dependencies=A)
+    async def pools_delete(name: str):
+        if not any(x["name"] == name for x in pools()):
+            raise HTTPException(404, "unknown pool")
+        used = [r.domain for r in store.list() if r.mode == "vpn" and r.target == name]
+        if used:
+            raise HTTPException(409, f"Пул используют домены ({len(used)}): {', '.join(used[:3])}. Сначала переназначьте их.")
+        store.set_setting("vpn_pools", [x for x in pools() if x["name"] != name])
+        await do_apply(quiet=True)
         return {"ok": True}
 
     # ---- удалённый доступ (WireGuard-сервер) ----
@@ -631,23 +887,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routes_now = store.list()
         sp = specs()
         tgc = store.get_setting("telegram", {"enabled": False, "group": "auto"})
-        ip_route = None
-        if tgc.get("enabled") and tgc.get("group") in vpnlib.groups_of(sp):
+        ip_route, tg_extra = None, None
+        if tgc.get("enabled") and tgc.get("group") in vpn_groups():
             have = {r.domain for r in routes_now}
             routes_now = routes_now + [Route(domain=d, mode="vpn", target=tgc["group"], source="auto", note="Telegram")
                                        for d in tg.TG_DOMAINS if d not in have]
-            ip_route = (tgc["group"], tg.TG_CIDRS)
-        files = render_all(routes_now, dns_cfg(), direct, current_mode()["mode"])
+            tg_extra = (tgc["group"], "soft")
+            ip_route = (vpnlib.group_tag(tgc["group"], "soft"), tg.TG_CIDRS)
+        groups = plan(routes_now, tg_extra)
+        tags = {g["tag"] for g in groups}
+        await rebalance(groups, push=False)  # дефолт selector'ов в конфиге = то, что выбрали по проверкам
+
+        def tag_of(r: Route) -> str:
+            return vpnlib.group_tag(r.target, r.policy)
+        vpn_ok = [r for r in routes_now if r.mode == "vpn" and valid_vpn_target(r.target) and tag_of(r) in tags]
+        # в рендер правил идёт тег группы вместо названия пула; домены VPN-правил без рабочих узлов не заворачиваем
+        render_routes = [r.model_copy(update={"target": tag_of(r)}) if r in vpn_ok else r for r in routes_now if r.mode != "vpn" or r in vpn_ok]
+        files = render_all(render_routes, dns_cfg(), direct, current_mode()["mode"])
         secret = store.get_setting("clash_secret")
         if not secret:
             secret = secrets.token_hex(16)
             store.set_setting("clash_secret", secret)
-        used = {r.target for r in routes_now if r.mode == "vpn" and r.target}
-        cfg = vpnlib.render_config(sp, used, store.get_setting("vpn_selected", {}), secret, f"{s.singbox_dir}", ip_route)
+        cfg = vpnlib.render_config(sp, groups, store.get_setting("vpn_selected", {}), secret, f"{s.singbox_dir}", ip_route,
+                                   {tag_of(r) for r in vpn_ok})
         files["singbox/config.json"] = json.dumps(cfg, indent=2, ensure_ascii=False)
         files["dnsmasq/netpanel-vpn.conf"] = vpnlib.render_dnsmasq(
-            [r.domain for r in routes_now if r.mode == "vpn" and r.target in vpnlib.groups_of(sp) and "/" not in r.domain
-             and not r.domain.replace(".", "").isdigit()])
+            [r.domain for r in vpn_ok if "/" not in r.domain and not r.domain.replace(".", "").isdigit()])
         for rel, content in files.items():
             path = os.path.join(s.out_dir, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -662,7 +927,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ---- Telegram через VPN (по IP-подсетям + домены) ----
     def tg_state():
         c = store.get_setting("telegram", {"enabled": False, "group": "auto"})
-        groups = vpnlib.groups_of(specs())
+        groups = vpn_groups()
         return {"enabled": bool(c.get("enabled")), "group": c.get("group", "auto"), "groups": groups,
                 "active": bool(c.get("enabled")) and c.get("group") in groups, "cidrs": tg.TG_CIDRS, "domains": tg.TG_DOMAINS}
 
@@ -672,7 +937,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/telegram", dependencies=A)
     async def telegram_put(body: TelegramIn):
-        if body.enabled and body.group not in vpnlib.groups_of(specs()):
+        if body.enabled and body.group not in vpn_groups():
             raise HTTPException(400, "Сначала добавьте VPN-узел: без него Telegram некуда направить")
         store.set_setting("telegram", {"enabled": body.enabled, "group": body.group})
         store.add_event("apply", f"Telegram через VPN: {'включён (' + body.group + ')' if body.enabled else 'выключен'}")

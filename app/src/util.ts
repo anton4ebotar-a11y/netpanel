@@ -24,3 +24,11 @@ export const DNS_MODE_RU: Record<string, [string, string]> = {
   fastest_addr: ["Самый быстрый IP", "из ответов берём адрес с лучшим пингом"],
 };
 export const cls = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
+
+export const NODE_STATE_RU: Record<string, [string, string]> = {
+  ok: ["работает", "ok"],
+  ip_blocked: ["адрес заблокирован", "bad"],
+  cut: ["обрыв 16–32 КБ", "bad"],
+  down: ["не отвечает", "bad"],
+  unknown: ["не проверен", ""],
+};

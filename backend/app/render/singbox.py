@@ -2,6 +2,7 @@ import json
 from collections import defaultdict
 
 from ..models import Route
+from ..vpn import slug
 
 
 def render_singbox(routes: list[Route]) -> dict[str, str]:
@@ -15,7 +16,7 @@ def render_singbox(routes: list[Route]) -> dict[str, str]:
             block.append(r.domain)
     files = {}
     for g, doms in groups.items():
-        files[f"singbox/vpn-{g}.json"] = json.dumps(
+        files[f"singbox/vpn-{slug(g)}.json"] = json.dumps(
             {"version": 2, "rules": [{"domain_suffix": sorted(set(doms))}]}, indent=2)
     if block:
         files["singbox/block.json"] = json.dumps(

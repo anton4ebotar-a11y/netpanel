@@ -67,18 +67,25 @@ def test_render_config_groups_and_rules():
     specs = [{**one(f"vless://{UUID}@a.example:443?type=ws&security=tls#A"), "id": "1", "group": "fi", "enabled": True},
              {**one(WG), "id": "2", "name": "wg", "group": "fi", "enabled": True},
              {**one("http://p.example:80#P"), "id": "3", "group": "main", "enabled": False}]
-    cfg = vpn.render_config(specs, {"fi", "main"}, {"fi": "wg"}, "sec", "/d")
+    groups = vpn.plan_groups(specs, [], {("fi", "soft"), ("main", "soft")})
+    assert [g["tag"] for g in groups] == ["fi"]  # у группы main нет включённых узлов
+    cfg = vpn.render_config(specs, groups, {"fi": "wg"}, "sec", "/d", None, {"fi"})
     tags = {o["tag"]: o for o in cfg["outbounds"]}
     assert tags["fi"]["type"] == "selector" and tags["fi"]["default"] == "wg" and tags["fi"]["outbounds"] == ["A", "wg"]
-    assert tags["auto"]["type"] == "urltest" and "P" not in tags["auto"]["outbounds"]
-    assert "main" not in tags and cfg["endpoints"][0]["tag"] == "wg"
-    assert [r.get("outbound") for r in cfg["route"]["rules"]] == [None, "fi"]  # sniff, затем правило группы fi
+    assert tags["probe"]["outbounds"] == ["A", "wg"] and "P" not in tags
+    assert cfg["endpoints"][0]["tag"] == "wg"
+    # проверочный вход идёт первым правилом, затем sniff, затем правило группы
+    assert [r.get("outbound") or r.get("action") for r in cfg["route"]["rules"]] == ["probe", "sniff", "fi"]
+    assert cfg["route"]["rules"][0]["inbound"] == ["probe-in"]
+    assert {i["tag"] for i in cfg["inbounds"]} == {"tp-in", "probe-in"}
+    assert [i for i in cfg["inbounds"] if i["tag"] == "probe-in"][0]["listen"] == "127.0.0.1"
     assert cfg["route"]["rule_set"] == [{"type": "local", "tag": "vpn-fi", "format": "source", "path": "/d/vpn-fi.json"}]
     assert cfg["experimental"]["clash_api"]["secret"] == "sec" and cfg["inbounds"][0]["type"] == "tproxy"
-    # без узлов: только direct, группы нет
-    empty = vpn.render_config([], {"fi"}, {}, "s", "/d")
+    # без узлов: только direct, групп и проверочного входа нет
+    empty = vpn.render_config([], [], {}, "s", "/d")
     assert [o["tag"] for o in empty["outbounds"]] == ["direct"] and "rule_set" not in empty["route"]
-    assert vpn.groups_of([]) == []
+    assert [i["tag"] for i in empty["inbounds"]] == ["tp-in"]
+    assert vpn.pool_names([], []) == []
 
 
 def test_dnsmasq_lines():

@@ -202,6 +202,88 @@ class RealBackend(Backend):
         ip = (await self._wan()).get("ip", "")
         return "" if ip in ("—", None) else ip
 
+    # ---- VPN: состояние и проверки ----
+    _probe_lock: asyncio.Lock | None = None
+
+    async def vpn_status(self) -> dict:
+        running = (await _run("systemctl", "is-active", "sing-box.service"))[0] == 0
+        chosen: dict[str, str] = {}
+        if running:
+            try:
+                for name, pr in (await self._clash("GET", "/proxies")).json().get("proxies", {}).items():
+                    if pr.get("type") == "Selector" and name != "probe":
+                        chosen[name] = pr.get("now", "")
+            except Exception:
+                pass
+        return {"running": running, "chosen": chosen}
+
+    async def node_health(self, specs: list[dict], targets: list | None = None) -> dict[str, dict]:
+        from ..probe import tcp_check, tunnel_check
+        from ..vpn import PROBE_PORT, UDP_PROTOCOLS
+        out: dict[str, dict] = {}
+
+        async def ip_check(sp: dict):
+            if sp["protocol"] in UDP_PROTOCOLS:
+                return sp["id"], (None, None, "")
+            return sp["id"], await asyncio.to_thread(tcp_check, sp["server"], sp["port"])
+        ipres = dict(await asyncio.gather(*(ip_check(sp) for sp in specs)))
+        todo = []
+        for sp in specs:
+            ok, ms, why = ipres[sp["id"]]
+            base = {"ip_ok": ok, "ip_ms": ms}
+            if ok is False:
+                out[sp["id"]] = {**base, "state": "ip_blocked", "ms": None, "kb": 0, "detail": f"адрес узла недоступен: {why}"}
+            else:
+                todo.append((sp, base))
+        if not todo:
+            return out
+        running = (await _run("systemctl", "is-active", "sing-box.service"))[0] == 0
+
+        def probe_port_open() -> bool:
+            try:
+                socket.create_connection(("127.0.0.1", PROBE_PORT), timeout=1).close()
+                return True
+            except OSError:
+                return False
+        reason = ""
+        if not running:
+            reason = "sing-box не запущен: проверка через туннель невозможна"
+        elif not await asyncio.to_thread(probe_port_open):
+            reason = "у sing-box нет проверочного входа: нажмите «Применить» или перезапустите sing-box"
+        if reason:
+            for sp, base in todo:
+                out[sp["id"]] = {**base, "state": "unknown", "ms": None, "kb": 0, "detail": reason}
+            return out
+        if self._probe_lock is None:
+            self._probe_lock = asyncio.Lock()
+        async with self._probe_lock:  # selector «probe» один: узлы проверяем по очереди
+            for sp, base in todo:
+                if not await self.select_node("probe", sp["name"]):
+                    out[sp["id"]] = {**base, "state": "unknown", "ms": None, "kb": 0, "detail": "узла нет в конфиге sing-box: нажмите «Применить»"}
+                    continue
+                r = await asyncio.to_thread(tunnel_check, ("127.0.0.1", PROBE_PORT), [tuple(x) for x in targets] if targets else None)
+                out[sp["id"]] = {**base, **r}
+        return out
+
+    async def http_get(self, url: str, via_vpn: bool = False, timeout: float = 20) -> tuple[int, dict, bytes]:
+        from ..subscriptions import UA, MAX_BYTES, http_get_socks
+        from ..vpn import PROBE_PORT
+        if not via_vpn:
+            import httpx
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers={"User-Agent": UA}) as c:
+                r = await c.get(url)
+            return r.status_code, {k.lower(): v for k, v in r.headers.items()}, r.content[:MAX_BYTES]
+        st = await self.vpn_status()
+        now = st["chosen"].get("auto")
+        if not st["running"] or not now:
+            raise OSError("VPN не запущен — загрузить через него нельзя")
+        if self._probe_lock is None:
+            self._probe_lock = asyncio.Lock()
+        async with self._probe_lock:
+            if not await self.select_node("probe", now):
+                raise OSError("не удалось выбрать узел для загрузки")
+            return await asyncio.to_thread(http_get_socks, url, ("127.0.0.1", PROBE_PORT), timeout)
+
     # ---- звонки (UDP/STUN) ----
     CALLS_HELPER = "/usr/local/lib/netpanel/zapret-calls.sh"
 

@@ -36,6 +36,8 @@ class Settings:
     singbox_dir: str = os.getenv("PANEL_SINGBOX_DIR", "/var/lib/netpanel/singbox")
     dnsmasq_vpn_conf: str = os.getenv("PANEL_DNSMASQ_VPN", "/etc/dnsmasq.d/netpanel-vpn.conf")
     wg_dir: str = os.getenv("PANEL_WG_DIR", "/var/lib/netpanel/wg")
+    vpn_first_delay: float = 20.0  # пауза перед первой проверкой узлов после старта, сек
+    vpn_loop_interval: float = 180.0  # период фонового цикла VPN, сек
     tgws_env: str = os.getenv("PANEL_TGWS_ENV", "/var/lib/netpanel/tgws.env")
     zapret_dir: str = os.getenv("PANEL_ZAPRET_DIR", "/opt/zapret2")
     bypass_services: str = "zapret2,sing-box"  # службы обхода (имена systemd-юнитов)
