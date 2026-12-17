@@ -368,7 +368,10 @@ def test_tcp_check(monkeypatch):
     srv, port = _serve(lambda c: c.close())
     ok, ms, why = probe.tcp_check("127.0.0.1", port)
     assert ok and why == "" and ms is not None
-    srv.close()
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()  # порт заведомо свободен: никто не слушает
     ok, ms, why = probe.tcp_check("127.0.0.1", port, timeout=1)
     assert not ok and str(port) in why
     monkeypatch.setattr(probe, "resolve_v4", lambda h, d=None: [])
