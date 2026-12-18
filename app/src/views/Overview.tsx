@@ -29,7 +29,7 @@ export default function Overview(ctx: Ctx) {
   };
   const apply = async () => {
     setBusy(true);
-    try { const r = await api.apply(); toast(`Применено: ${r.written.length} файлов`); } catch (e) { toast(String((e as Error).message), true); } finally { setBusy(false); }
+    try { const r = await api.apply(); { toast(`Применено: ${r.written.length} файлов`); if (r.note) toast(r.note, true); } } catch (e) { toast(String((e as Error).message), true); } finally { setBusy(false); }
   };
 
   const rx = useTween(sys?.rx_bps ?? 0), tx = useTween(sys?.tx_bps ?? 0);

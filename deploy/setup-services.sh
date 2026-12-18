@@ -15,6 +15,9 @@ NFT=$(command -v nft || echo /usr/sbin/nft)
 mkdir -p /usr/local/lib/netpanel
 install -m 644 "$HERE/netpanel-acct.nft" /usr/local/lib/netpanel/acct.nft
 install -m 644 "$HERE/netpanel-acct.service" /etc/systemd/system/netpanel-acct.service
+# панель пишет домены VPN в /etc/dnsmasq.d, а ProtectSystem=full делает /etc только для чтения
+mkdir -p /etc/dnsmasq.d /etc/systemd/system/netpanel.service.d
+printf '[Service]\nReadWritePaths=/etc/dnsmasq.d\n' > /etc/systemd/system/netpanel.service.d/dnsmasq.conf
 systemctl daemon-reload
 systemctl enable netpanel-acct.service >/dev/null 2>&1
 systemctl restart netpanel-acct.service || echo "!! счётчики трафика не запустились (journalctl -u netpanel-acct)"
@@ -42,3 +45,4 @@ else
   echo "!! sudoers не прошёл проверку, не применяю"; rm -f "$TMP"; exit 1
 fi
 rm -f "$TMP"
+systemctl restart --no-block netpanel.service 2>/dev/null || true

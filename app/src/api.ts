@@ -128,7 +128,7 @@ export class Api {
   setPolicy = (mac: string, policy: "smart" | "direct") =>
     this.req(`/api/devices/${encodeURIComponent(mac)}/policy`, { method: "PUT", body: JSON.stringify({ policy }) });
   events = (limit = 100, kind = "") => this.req<EventT[]>(`/api/events?limit=${limit}${kind ? `&kind=${kind}` : ""}`);
-  apply = () => this.post<{ written: string[]; reloaded: string[] }>("/api/apply");
+  apply = () => this.post<{ written: string[]; reloaded: string[]; note?: string }>("/api/apply");
 
   connections(onData: (c: Conn[]) => void, onState: (ok: boolean) => void): () => void {
     let ws: WebSocket | null = null, stop = false, timer: number | undefined;
