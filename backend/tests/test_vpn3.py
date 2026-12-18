@@ -109,6 +109,8 @@ def test_apply_xray_restarts_only_on_change(tmp_path, monkeypatch):
         if a[:2] == ("systemctl", "is-active"):
             return (0 if state["active"] else 3), ""
         if len(a) > 2 and a[1:3] == ("run", "-test"):
+            # настоящий Xray определяет формат по расширению файла; проверяем, что и расширение, и формат заданы
+            assert a[3:5] == ("-format", "json") and a[-1].endswith(".json")
             return state["test_rc"], "bad config line"
         if "restart" in a:
             state["active"] = True
@@ -123,7 +125,7 @@ def test_apply_xray_restarts_only_on_change(tmp_path, monkeypatch):
     state["test_rc"] = 1
     note = asyncio.run(be._apply_xray('{"inbounds": [1]}'))
     assert "не прошёл проверку" in note and "bad config line" in note
-    assert (tmp_path / "xr" / "config.json").read_text() == cfg and not (tmp_path / "xr" / "config.json.new").exists()
+    assert (tmp_path / "xr" / "config.json").read_text() == cfg and not (tmp_path / "xr" / "config.new.json").exists()
     # xhttp-узлов не осталось → служба останавливается
     assert asyncio.run(be._apply_xray("")) == ""
     assert any("stop" in c for c in calls)

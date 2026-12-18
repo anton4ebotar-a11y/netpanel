@@ -725,7 +725,7 @@ class RealBackend(Backend):
         if not Path(xr).exists():
             return "xhttp-узлы: Xray не установлен (sudo sh /opt/netpanel/current/deploy/install-xray.sh)"
         d = Path(self.s.xray_dir)
-        cfg, new = d / "config.json", d / "config.json.new"
+        cfg, new = d / "config.json", d / "config.new.json"  # Xray берёт формат по расширению: .json обязательно
         try:
             d.mkdir(parents=True, exist_ok=True)
             old = cfg.read_text() if cfg.exists() else ""
@@ -734,7 +734,7 @@ class RealBackend(Backend):
             _atomic(new, content, 0o600)
         except OSError as e:
             return f"Xray: не удалось записать конфиг: {e}"
-        rc, out = await _run(xr, "run", "-test", "-c", str(new), timeout=20)
+        rc, out = await _run(xr, "run", "-test", "-format", "json", "-c", str(new), timeout=20)
         if rc != 0:
             new.unlink(missing_ok=True)
             return f"Xray: конфиг не прошёл проверку, оставлен прежний ({out.strip().splitlines()[-1] if out.strip() else rc})"
