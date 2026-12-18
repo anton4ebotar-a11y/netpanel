@@ -57,6 +57,9 @@ class Node(BaseModel):
     kb: int = 0
     detail: str = ""
     tested_at: Optional[float] = None
+    speed_mbps: Optional[float] = None
+    speed_at: Optional[float] = None
+    speed_detail: str = ""
 
 
 class NodeImport(BaseModel):

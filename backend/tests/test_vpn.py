@@ -39,8 +39,8 @@ def test_vless_transports():
 
 
 def test_vless_rejects():
-    with pytest.raises(vpn.VpnError, match="xhttp"):
-        one(f"vless://{UUID}@h.example:443?type=xhttp&security=tls#X")
+    with pytest.raises(vpn.VpnError, match="kcp"):
+        one(f"vless://{UUID}@h.example:443?type=kcp&security=tls#X")
     with pytest.raises(vpn.VpnError, match="UUID"):
         one("vless://nope@h.example:443?type=tcp#X")
     with pytest.raises(vpn.VpnError, match="Telegram"):

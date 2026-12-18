@@ -239,3 +239,67 @@ def tunnel_check(proxy: tuple[str, int], targets: list[tuple[str, str]] | None =
     if last.method == "tls+data" and last.kb >= 1:
         return {"state": "cut", "ms": last.ms, "kb": last.kb, "detail": f"поток оборвался на {last.kb} КБ (блок 16–32 КБ)"}
     return {"state": "down", "ms": None, "kb": last.kb, "detail": last.detail}
+
+
+# ---- замер скорости узла ----
+SPEED_TARGETS = [("speed.cloudflare.com", "/__down?bytes=30000000"), ("proof.ovh.net", "/files/10Mb.dat")]
+
+
+def speed_check(proxy: tuple[str, int], targets: list[tuple[str, str]] | None = None, seconds: float = 8.0, max_bytes: int = 30_000_000) -> dict:
+    """Скорость загрузки через SOCKS5-вход sing-box: до `seconds` секунд или `max_bytes` байт.
+    Возвращает {"mbps": float|None, "mb": float, "detail": str}. Мбит/с считаются по телу ответа, без рукопожатия."""
+    last = "нет данных"
+    for host, path in targets or SPEED_TARGETS:
+        try:
+            raw = socks5_connect(proxy, host, 443, 6)
+        except OSError as e:
+            last = f"узел не отвечает ({e if isinstance(e, SocksError) else _err_name(e)})"
+            continue
+        try:
+            try:
+                s = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+            except (OSError, ssl.SSLError):
+                last = "обрыв при рукопожатии TLS"
+                continue
+            with s:
+                s.settimeout(6)
+                try:
+                    s.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 NetPanel/speed\r\n"
+                               "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").encode())
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = s.recv(16384)
+                        if not chunk:
+                            raise OSError("пустой ответ")
+                        buf += chunk
+                        if len(buf) > 65536:
+                            raise OSError("слишком длинный заголовок")
+                except (OSError, ssl.SSLError) as e:
+                    last = f"нет ответа ({e})" if not isinstance(e, socket.timeout) else "сайт не отвечает"
+                    continue
+                head, _, first = buf.partition(b"\r\n\r\n")
+                if b" 200" not in head.split(b"\r\n", 1)[0]:
+                    status_line = head.split(b"\r\n", 1)[0].decode("latin1")[:40]
+                    last = f"сервер ответил: {status_line}"
+                    continue
+                t0, got = time.time(), 0
+                while got + len(first) < max_bytes and time.time() - t0 < seconds:
+                    try:
+                        chunk = s.recv(65536)
+                    except (OSError, ssl.SSLError):
+                        break
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                dt = time.time() - t0
+                total = got + len(first)
+                if total < 65536:
+                    last = f"получено только {total // 1024} КБ (обрыв)"
+                    continue
+                return {"mbps": round(got * 8 / max(dt, 0.05) / 1e6, 1), "mb": round(total / 1e6, 1), "detail": ""}
+        finally:
+            try:
+                raw.close()
+            except OSError:
+                pass
+    return {"mbps": None, "mb": 0.0, "detail": last}

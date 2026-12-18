@@ -1,0 +1,20 @@
+[Unit]
+Description=Xray (мост для xhttp-узлов NetPanel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=netpanel
+Group=netpanel
+ExecStart=/usr/local/bin/xray run -c /var/lib/netpanel/xray/config.json
+# только локальные SOCKS-входы на 127.0.0.1 и исходящие соединения: привилегии не нужны
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+LimitNOFILE=65535
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

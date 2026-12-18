@@ -64,6 +64,10 @@ class Backend(ABC):
         """{id узла: {"state": ok|ip_blocked|cut|down|unknown, "ip_ok", "ip_ms", "ms", "kb", "detail"}}"""
         raise NotAvailable("не поддерживается")
 
+    async def node_speed(self, specs: list[dict]) -> dict[str, dict]:
+        """{id узла: {"mbps": float|None, "mb": float, "detail": str}} — замер скорости загрузки через каждый узел."""
+        raise NotAvailable("не поддерживается")
+
     async def http_get(self, url: str, via_vpn: bool = False, timeout: float = 20) -> tuple[int, dict, bytes]:
         raise NotAvailable("не поддерживается")
 

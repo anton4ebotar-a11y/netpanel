@@ -34,6 +34,7 @@ class Settings:
     dns_log: str = os.getenv("PANEL_DNS_LOG", "/var/log/dnsmasq.log")
     tune_settle: float = float(os.getenv("PANEL_TUNE_SETTLE", "0.8"))  # пауза после перезагрузки списков перед проверкой
     singbox_dir: str = os.getenv("PANEL_SINGBOX_DIR", "/var/lib/netpanel/singbox")
+    xray_dir: str = os.getenv("PANEL_XRAY_DIR", "/var/lib/netpanel/xray")
     dnsmasq_vpn_conf: str = os.getenv("PANEL_DNSMASQ_VPN", "/etc/dnsmasq.d/netpanel-vpn.conf")
     wg_dir: str = os.getenv("PANEL_WG_DIR", "/var/lib/netpanel/wg")
     vpn_first_delay: float = 20.0  # пауза перед первой проверкой узлов после старта, сек

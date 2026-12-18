@@ -105,7 +105,7 @@ select.in { cursor: pointer; }
 .r-dom { grid-template-columns: minmax(160px, 2fr) 170px minmax(110px, 1fr) 120px 70px; }
 .r-zap { grid-template-columns: minmax(150px, 2fr) 90px 100px minmax(120px, 1.5fr) 230px; }
 .r-conn { grid-template-columns: minmax(150px, 2fr) minmax(110px, 1fr) minmax(120px, 1.2fr) minmax(110px, 1.1fr) 80px 80px; }
-.r-node { grid-template-columns: 14px minmax(140px, 1.6fr) 150px minmax(130px, 1.4fr) 70px 210px; }
+.r-node { grid-template-columns: 14px minmax(140px, 1.5fr) 130px minmax(120px, 1.3fr) 64px 92px 300px; }
 textarea.in { width: 100%; min-height: 84px; resize: vertical; font-family: ui-monospace, monospace; font-size: 12px; }
 .r-q { grid-template-columns: 66px minmax(150px, 1.7fr) minmax(110px, 1fr) 50px minmax(100px, 1fr) minmax(110px, 1fr) 60px 100px; }
 .r-dd { grid-template-columns: minmax(160px, 2fr) 170px minmax(150px, 1.2fr); }

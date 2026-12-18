@@ -29,7 +29,7 @@ def test_parse_vmess_trojan_ss_hy2():
     assert n["protocol"] == "vmess" and n["name"] == "VM" and n["p"]["network"] == "ws" and n["p"]["security"] == "tls"
     kind, o = vpn.outbound({**n, "id": "1"}, "VM")
     assert kind == "outbounds" and o["type"] == "vmess" and o["uuid"] == UUID and o["transport"]["type"] == "ws" and o["tls"]["server_name"] == "vm.example"
-    with pytest.raises(vpn.VpnError, match="xhttp"):
+    with pytest.raises(vpn.VpnError, match="только для VLESS"):
         vpn.parse_one(vmess(net="xhttp"))
 
     t = vpn.parse_one("trojan://s3cret@tr.example:8443?security=tls&sni=cdn.example&type=grpc&serviceName=svc#TR")
@@ -61,11 +61,11 @@ def test_parse_vmess_trojan_ss_hy2():
 
 def test_parse_subscription_formats():
     links = "\n".join([f"vless://{UUID}@a.example:443?type=ws&security=tls#A", vmess(), "trojan://p@t.example:443#T",
-                       f"vless://{UUID}@x.example:443?type=xhttp#bad", "garbage line", f"vless://{UUID}@a.example:443?type=ws&security=tls#A"])
+                       f"vless://{UUID}@x.example:443?type=kcp#bad", "garbage line", f"vless://{UUID}@a.example:443?type=ws&security=tls#A"])
     for body in (links, b64(links), b64(links).encode(), "\ufeff" + links):
         nodes, skipped = vpn.parse_subscription(body)
         assert [n["protocol"] for n in nodes] == ["vless", "vmess", "trojan"]  # дубль убран
-        assert len(skipped) == 2 and any("xhttp" in x for x in skipped)
+        assert len(skipped) == 2 and any("kcp" in x for x in skipped)
     with pytest.raises(vpn.VpnError, match="JSON"):
         vpn.parse_subscription('{"outbounds": []}')
     with pytest.raises(vpn.VpnError, match="нет поддерживаемых"):

@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Ctx } from "../App";
 import { usePoll } from "../hooks";
 import { AddNodeCard, NodesCard, PoolsCard, SubsCard } from "./VpnPanels";
 
 export default function Nodes({ api, toast }: Ctx) {
-  const [st, err, reload] = usePoll(() => api.vpn(), 6000, [api]);
+  const [fast, setFast] = useState(false);
+  const [st, err, reload] = usePoll(() => api.vpn(), fast ? 1500 : 6000, [api, fast]);
+  useEffect(() => { setFast(!!st?.speed?.running); }, [st?.speed?.running]);
   const [tgs, , reloadTg] = usePoll(() => api.telegram(), 5000, [api]);
   const [tgGroup, setTgGroup] = useState<string | null>(null);
   const tg = async (en: boolean) => { try { const r = await api.setTelegram(en, tgGroup ?? tgs?.group ?? "auto"); toast(en ? "Telegram направлен через VPN" : "Telegram больше не идёт через VPN"); if (r.note) toast(r.note); reloadTg(); } catch (e) { toast(String((e as Error).message), true); } };

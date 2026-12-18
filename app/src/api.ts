@@ -94,6 +94,7 @@ export class Api {
   select = (g: string, n: string) => this.post(`/api/nodes/${encodeURIComponent(g)}/${encodeURIComponent(n)}/select`);
   vpn = () => this.req<VpnState>("/api/vpn");
   vpnTest = (ids?: string[]) => this.post<VpnState & { tested: number }>("/api/vpn/test", { ids: ids ?? null });
+  vpnSpeed = (ids?: string[]) => this.post<{ started: number }>("/api/vpn/speed", { ids: ids ?? null });
   vpnSettings = (check_interval_min: number) => this.req("/api/vpn/settings", { method: "PUT", body: JSON.stringify({ check_interval_min }) });
   unpin = (g: string) => this.req(`/api/vpn/pins/${encodeURIComponent(g)}`, { method: "DELETE" });
   addSub = (body: { url: string; name: string; interval_h: number; exclude: string }) => this.post<{ added: number; removed: number; kept: number; skipped: number }>("/api/subs", body);

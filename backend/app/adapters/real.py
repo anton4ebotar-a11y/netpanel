@@ -219,7 +219,7 @@ class RealBackend(Backend):
 
     async def node_health(self, specs: list[dict], targets: list | None = None) -> dict[str, dict]:
         from ..probe import tcp_check, tunnel_check
-        from ..vpn import PROBE_PORT, UDP_PROTOCOLS
+        from ..vpn import PROBE_PORT, UDP_PROTOCOLS, is_xhttp
         out: dict[str, dict] = {}
 
         async def ip_check(sp: dict):
@@ -238,6 +238,17 @@ class RealBackend(Backend):
         if not todo:
             return out
         running = (await _run("systemctl", "is-active", "sing-box.service"))[0] == 0
+        if any(is_xhttp(sp) for sp, _ in todo) and (await _run("systemctl", "is-active", "xray.service"))[0] != 0:
+            rest = []
+            for sp, base in todo:
+                if is_xhttp(sp):
+                    out[sp["id"]] = {**base, "state": "unknown", "ms": None, "kb": 0,
+                                     "detail": "Xray-мост для xhttp не запущен: sudo sh /opt/netpanel/current/deploy/install-xray.sh, затем «Применить правила»"}
+                else:
+                    rest.append((sp, base))
+            todo = rest
+            if not todo:
+                return out
 
         def probe_port_open() -> bool:
             try:
@@ -263,6 +274,22 @@ class RealBackend(Backend):
                     continue
                 r = await asyncio.to_thread(tunnel_check, ("127.0.0.1", PROBE_PORT), [tuple(x) for x in targets] if targets else None)
                 out[sp["id"]] = {**base, **r}
+        return out
+
+    async def node_speed(self, specs: list[dict]) -> dict[str, dict]:
+        from ..probe import speed_check
+        from ..vpn import PROBE_PORT
+        out: dict[str, dict] = {}
+        if (await _run("systemctl", "is-active", "sing-box.service"))[0] != 0:
+            return {sp["id"]: {"mbps": None, "mb": 0.0, "detail": "sing-box не запущен"} for sp in specs}
+        if self._probe_lock is None:
+            self._probe_lock = asyncio.Lock()
+        async with self._probe_lock:  # тот же selector «probe», что и у проверок: по очереди
+            for sp in specs:
+                if not await self.select_node("probe", sp["name"]):
+                    out[sp["id"]] = {"mbps": None, "mb": 0.0, "detail": "узла нет в конфиге sing-box: нажмите «Применить правила»"}
+                    continue
+                out[sp["id"]] = await asyncio.to_thread(speed_check, ("127.0.0.1", PROBE_PORT))
         return out
 
     async def http_get(self, url: str, via_vpn: bool = False, timeout: float = 20) -> tuple[int, dict, bytes]:
@@ -668,6 +695,7 @@ class RealBackend(Backend):
             _atomic(new, files["singbox/config.json"], 0o600)
         except OSError as e:
             return {"note": f"sing-box: не удалось записать конфиг: {e}"}
+        xnote = await self._apply_xray(files.get("xray/config.json", ""))
         sb = shutil.which("sing-box") or "/usr/local/bin/sing-box"
         rc, out = await _run(sb, "check", "-c", str(new), timeout=20)
         if rc != 0:
@@ -675,7 +703,7 @@ class RealBackend(Backend):
             return {"note": f"sing-box: конфиг не прошёл проверку, оставлен прежний ({out.strip().splitlines()[-1] if out.strip() else rc})", "error": True}
         os.replace(new, cfg)
         self._clash_secret = ""
-        notes = []
+        notes = [xnote] if xnote else []
         rc, _ = await _run("sudo", "-n", "systemctl", "reload", "sing-box.service", timeout=15)
         if rc != 0:
             notes.append("служба sing-box не запущена, конфиг применится при её включении")
@@ -685,6 +713,34 @@ class RealBackend(Backend):
         if dn:
             notes.append(dn)
         return {"note": "; ".join(notes)}
+
+    async def _apply_xray(self, content: str) -> str:
+        """Xray-мост для xhttp-узлов: пишет конфиг, проверяет и перезапускает службу только при изменении."""
+        xr = shutil.which("xray") or "/usr/local/bin/xray"
+        active = (await _run("systemctl", "is-active", "xray.service"))[0] == 0
+        if not content:  # xhttp-узлов нет: мост не нужен
+            if active:
+                await _run("sudo", "-n", "systemctl", "stop", "xray.service", timeout=20)
+            return ""
+        if not Path(xr).exists():
+            return "xhttp-узлы: Xray не установлен (sudo sh /opt/netpanel/current/deploy/install-xray.sh)"
+        d = Path(self.s.xray_dir)
+        cfg, new = d / "config.json", d / "config.json.new"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            old = cfg.read_text() if cfg.exists() else ""
+            if old == content and active:
+                return ""
+            _atomic(new, content, 0o600)
+        except OSError as e:
+            return f"Xray: не удалось записать конфиг: {e}"
+        rc, out = await _run(xr, "run", "-test", "-c", str(new), timeout=20)
+        if rc != 0:
+            new.unlink(missing_ok=True)
+            return f"Xray: конфиг не прошёл проверку, оставлен прежний ({out.strip().splitlines()[-1] if out.strip() else rc})"
+        os.replace(new, cfg)
+        rc, _ = await _run("sudo", "-n", "systemctl", "restart", "xray.service", timeout=30)
+        return "" if rc == 0 else "Xray-мост не перезапустился (journalctl -u xray)"
 
     async def _apply_dnsmasq(self, content: str) -> str:
         p = Path(self.s.dnsmasq_vpn_conf)

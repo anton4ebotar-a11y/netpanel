@@ -72,6 +72,12 @@ export function NodesCard({ api, toast, st, reload }: P) {
     await run(async () => { const r = await api.vpnTest(ids); toast(ids ? "Узел проверен" : `Проверено узлов: ${r.tested}`); });
     setBusy("");
   };
+  const speed = async (ids?: string[]) => {
+    try { const r = await api.vpnSpeed(ids); toast(`Замер скорости запущен: ${r.started} узл.`); } catch (e) { toast(String((e as Error).message), true); }
+    reload();
+  };
+  const running = !!st?.speed?.running;
+  const fmtSpeed = (n: Node) => n.speed_mbps != null ? `${n.speed_mbps} Мбит/с` : n.speed_at ? "—" : "";
   const counts = nodes.reduce<Record<string, number>>((a, n) => { if (n.enabled) a[n.state] = (a[n.state] ?? 0) + 1; return a; }, {});
   const active = new Set((st?.groups ?? []).map((g) => g.active).filter(Boolean));
   return (
@@ -81,11 +87,12 @@ export function NodesCard({ api, toast, st, reload }: P) {
         <span className="dim">{["ok", "ip_blocked", "cut", "down", "unknown"].filter((k) => counts[k]).map((k) => `${NODE_STATE_RU[k][0]}: ${counts[k]}`).join(" · ")}</span>
         <div className="spacer" />
         <input className="in" style={{ width: 160 }} placeholder="Фильтр…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <button className="btn" disabled={running || !nodes.length} onClick={() => speed()} title="Скачивает до ~30 МБ через каждый рабочий узел (до 8 с на узел)">{running ? `Замер ${st?.speed.done ?? 0}/${st?.speed.total ?? 0}…` : "Замерить скорость"}</button>
         <button className="btn pri" disabled={!!busy || !nodes.length} onClick={() => test()}>{busy === "all" ? "Проверяю…" : "Проверить все"}</button>
       </div>
       <div className="sub" style={{ marginTop: 6 }}>Проверка делает два шага: (1) достучаться до адреса узла с роутера — так видно <b>блокировку по IP</b>; (2) провести через узел загрузку ≥ 32 КБ по TLS — так видно <b>обрыв на 16–32 КБ</b>. Нужен запущенный sing-box (кнопка «Применить правила»). Автопроверка идёт раз в {st?.interval_min ?? 20} мин.</div>
       <div className="rows" style={{ marginTop: 8 }}>
-        <div className="row head r-node"><span /><span>Имя</span><span>Протокол</span><span>Состояние</span><span className="right">Пинг</span><span /></div>
+        <div className="row head r-node"><span /><span>Имя</span><span>Протокол</span><span>Состояние</span><span className="right">Пинг</span><span className="right">Скорость</span><span /></div>
         {shown.map((n: Node) => {
           const [lbl, cls] = NODE_STATE_RU[n.state] ?? NODE_STATE_RU.unknown;
           return (
@@ -95,9 +102,11 @@ export function NodesCard({ api, toast, st, reload }: P) {
               <span className="dim">{n.protocol} · {n.transport}</span>
               <span className="ell" title={n.detail}>{lbl}{n.detail && n.state !== "ok" ? <span className="dim"> · {n.detail}</span> : null}</span>
               <span className="right mono">{n.latency_ms ? `${n.latency_ms} мс` : "—"}</span>
+              <span className="right mono" title={n.speed_detail || (n.speed_at ? `замер ${new Date(n.speed_at * 1000).toLocaleTimeString("ru-RU")}` : "")}>{fmtSpeed(n) || "—"}</span>
               <span className="right" style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
                 {active.has(n.name) && <span className="tag manual">в работе</span>}
                 <button className="btn sm" disabled={!!busy || !n.enabled} onClick={() => test([n.id])}>{busy === n.id ? "…" : "Проверить"}</button>
+                <button className="btn sm" disabled={running || !n.enabled} title="Замерить скорость этого узла" onClick={() => speed([n.id])}>⚡</button>
                 <button className="btn sm" onClick={() => run(() => api.patchNode(n.id, { enabled: !n.enabled }))}>{n.enabled ? "Выкл" : "Вкл"}</button>
                 <button className="btn sm danger" onClick={() => { if (confirm(`Удалить узел ${n.name}?`)) run(() => api.delNode(n.id), "Узел удалён"); }}>✕</button>
               </span>
@@ -184,7 +193,7 @@ export function AddNodeCard({ api, toast, reload }: Omit<P, "st">) {
   return (
     <div className="card" style={{ marginTop: 16, padding: 16 }}>
       <h3>Добавить узел вручную</h3>
-      <div className="sub" style={{ margin: "4px 0 10px" }}>Ссылка <b>vless:// vmess:// trojan:// ss:// hy2://</b>, <b>http(s)://</b> или <b>socks5://</b> прокси, либо текст WireGuard-конфига (.conf). По одной ссылке в строке.
+      <div className="sub" style={{ margin: "4px 0 10px" }}>Ссылка <b>vless:// vmess:// trojan:// ss:// hy2://</b> (VLESS с транспортом <b>xhttp</b> идёт через Xray: один раз выполните на мини-ПК <span className="mono">sudo sh /opt/netpanel/current/deploy/install-xray.sh</span>), <b>http(s)://</b> или <b>socks5://</b> прокси, либо текст WireGuard-конфига (.conf). По одной ссылке в строке.
         Ключи хранятся только на мини-ПК и в интерфейсе не показываются.</div>
       <textarea className="in" value={text} onChange={(e) => setText(e.target.value)} placeholder={"vless://uuid@server:443?type=ws&security=tls&…#имя\nили [Interface] … [Peer] …"} />
       <div style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "center", flexWrap: "wrap" }}>

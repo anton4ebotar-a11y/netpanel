@@ -333,7 +333,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---- VPN: узлы, подписки, пулы, проверки ----
     def node_views(status: dict) -> list[Node]:
-        h, active = vpn_health(), set(status.get("chosen", {}).values())
+        h, active, spd = vpn_health(), set(status.get("chosen", {}).values()), store.get_setting("vpn_speed", {})
         res = []
         for sp in specs():
             x = h.get(sp["id"], {})
@@ -342,7 +342,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             server=f"{sp['server']}:{sp['port']}", group=sp.get("group", "main"), alive=on and x.get("state") == "ok",
                             latency_ms=x.get("ms"), selected=sp["name"] in active, enabled=on, sub=sp.get("sub") or "",
                             state=x.get("state", "unknown"), ip_ok=x.get("ip_ok"), kb=x.get("kb", 0), detail=x.get("detail", ""),
-                            tested_at=x.get("at")))
+                            tested_at=x.get("at"), speed_mbps=spd.get(sp["id"], {}).get("mbps"), speed_at=spd.get(sp["id"], {}).get("at"),
+                            speed_detail=spd.get(sp["id"], {}).get("detail", "")))
         return res
 
     def plan(routes: list[Route] | None = None, extra: tuple[str, str] | None = None) -> list[dict]:
@@ -393,6 +394,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await rebalance()
         return res
 
+    speed_job = {"running": False, "done": 0, "total": 0}
+
+    async def run_speed(todo: list[dict]) -> None:
+        speed_job.update(running=True, done=0, total=len(todo))
+        try:
+            for x in todo:
+                res = (await backend.node_speed([x])).get(x["id"]) or {"mbps": None, "detail": "нет данных"}
+                spd = store.get_setting("vpn_speed", {})
+                spd[x["id"]] = {"mbps": res.get("mbps"), "detail": res.get("detail", ""), "at": time.time()}
+                live = {s["id"] for s in specs()}
+                store.set_setting("vpn_speed", {k: v for k, v in spd.items() if k in live})
+                speed_job["done"] += 1
+        except Exception as e:  # noqa: BLE001
+            store.add_event("node", f"Замер скорости прерван: {e}")
+        finally:
+            speed_job["running"] = False
+
+    speed_tasks: set = set()
+
+    @app.post("/api/vpn/speed", dependencies=A)
+    async def vpn_speed(body: TestIn):
+        if speed_job["running"]:
+            raise HTTPException(409, "Замер уже идёт")
+        h = vpn_health()
+        todo = [x for x in specs() if x.get("enabled", True) and (x["id"] in body.ids if body.ids is not None else h.get(x["id"], {}).get("state") == "ok")]
+        if not todo:
+            raise HTTPException(422, "Нет рабочих узлов для замера: сначала нажмите «Проверить все»")
+        speed_job.update(running=True, done=0, total=len(todo))
+        task = asyncio.create_task(run_speed(todo))
+        speed_tasks.add(task)
+        task.add_done_callback(speed_tasks.discard)
+        return {"started": len(todo)}
+
     STATE_RU = {"ok": "работает", "ip_blocked": "адрес заблокирован", "cut": "обрыв на 16–32 КБ", "down": "не отвечает", "unknown": "не проверен"}
 
     async def refresh_sub(sub: dict) -> dict:
@@ -435,7 +469,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pl_out.append({"name": name, "members": tokens, "order": order, "implicit": name not in ex,
                            "count": len(vpnlib.resolve_members(tokens, specs())),
                            "active": {g["policy"]: status.get("chosen", {}).get(g["tag"]) or sel.get(g["tag"]) for g in groups if g["target"] == name}})
-        return {"running": status.get("running", False), "interval_min": store.get_setting("vpn_check_min", 20),
+        return {"speed": dict(speed_job), "running": status.get("running", False), "interval_min": store.get_setting("vpn_check_min", 20),
                 "nodes": node_views(status), "subs": subs(), "pools": pl_out,
                 "groups": [{"tag": g["tag"], "target": g["target"], "policy": g["policy"], "active": status.get("chosen", {}).get(g["tag"]) or sel.get(g["tag"]),
                             "pinned": pins.get(g["tag"]), "members": g["members"], "pref": g["pref"]} for g in groups]}
@@ -912,12 +946,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                    {tag_of(r) for r in vpn_ok})
         files["singbox/config.json"] = json.dumps(cfg, indent=2, ensure_ascii=False)
         files["policy/tg-vpn"] = "1" if ip_route else "0"
+        xcfg = vpnlib.render_xray(sp)
+        files["xray/config.json"] = json.dumps(xcfg, indent=2, ensure_ascii=False) if xcfg else ""
         files["dnsmasq/netpanel-vpn.conf"] = vpnlib.render_dnsmasq(
             [r.domain for r in vpn_ok if "/" not in r.domain and not r.domain.replace(".", "").isdigit()])
         for rel, content in files.items():
             path = os.path.join(s.out_dir, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if rel == "singbox/config.json" else 0o644)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if rel in ("singbox/config.json", "xray/config.json") else 0o644)
             with os.fdopen(fd, "w") as f:
                 f.write(content)
         res = await backend.apply(files)

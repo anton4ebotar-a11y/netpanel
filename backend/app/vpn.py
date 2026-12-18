@@ -1,7 +1,7 @@
 """VPN-узлы: разбор ссылок/конфигов, генерация конфига sing-box, правила dnsmasq.
 
 Поддержано: VLESS (tcp / ws / grpc / httpupgrade / http, tls и reality), VMess, Trojan, Shadowsocks, Hysteria2,
-WireGuard, HTTP(S)-прокси, SOCKS5. Не поддержано: MTProto (sing-box его не умеет), xhttp/splithttp (нет в sing-box),
+WireGuard, HTTP(S)-прокси, SOCKS5. Не поддержано: MTProto (sing-box его не умеет), xhttp/splithttp идёт через Xray-мост (в sing-box его нет, см. render_xray),
 Shadowsocks с plugin.
 
 Пулы и группы: маршрут домена указывает пул узлов и политику. «Мягкая» политика разрешает при недоступности
@@ -24,6 +24,9 @@ UDP_PROTOCOLS = ("wireguard", "hysteria2")  # TCP-проверка адреса 
 RESERVED_NAMES = ("direct", "auto", "probe")
 SELECTOR_PORT = 7895
 PROBE_PORT = 7896  # локальный SOCKS-вход sing-box для проверок узлов
+XHTTP_BASE = 17100  # локальные SOCKS-входы Xray-моста для xhttp-узлов: 17100..19099
+XHTTP_SPAN = 2000
+XHTTP_MODES = ("auto", "packet-up", "stream-up", "stream-one")
 CLASH_ADDR = "127.0.0.1:9090"
 TEST_URL = "https://www.gstatic.com/generate_204"
 
@@ -78,11 +81,11 @@ def parse_vless(link: str) -> dict:
         raise VpnError("VLESS: UUID некорректен")
     qs = parse_qs(u.query)
     net = _q(qs, "type", "tcp").lower()
-    if net in ("xhttp", "splithttp"):
-        raise VpnError("Транспорт xhttp не поддерживается sing-box. Включите на сервере ws, grpc, httpupgrade или reality+tcp.")
+    if net == "splithttp":
+        net = "xhttp"
     if net == "h2":
         net = "http"
-    if net not in ("tcp", "ws", "grpc", "httpupgrade", "http"):
+    if net not in ("tcp", "ws", "grpc", "httpupgrade", "http", "xhttp"):
         raise VpnError(f"Транспорт {net} не поддерживается")
     if _q(qs, "headerType", "none") not in ("none", ""):
         raise VpnError("tcp с headerType=http не поддерживается")
@@ -94,6 +97,19 @@ def parse_vless(link: str) -> dict:
          "host": _q(qs, "host"), "path": _q(qs, "path") or ("/" if net in ("ws", "httpupgrade", "http") else ""),
          "service_name": _q(qs, "serviceName"), "pbk": _q(qs, "pbk"), "sid": _q(qs, "sid"),
          "insecure": _q(qs, "allowInsecure") in ("1", "true")}
+    if net == "xhttp":
+        mode = _q(qs, "mode", "auto").lower()
+        if mode not in XHTTP_MODES:
+            raise VpnError(f"XHTTP: режим {mode} не поддерживается")
+        extra = _q(qs, "extra")
+        if extra:
+            try:
+                if not isinstance(json.loads(extra), dict):
+                    raise ValueError
+            except ValueError:
+                raise VpnError("XHTTP: параметр extra должен быть JSON-объектом")
+        p.update(mode=mode, extra=extra, spx=_q(qs, "spx"), encryption=_q(qs, "encryption", "none") or "none",
+                 path=_q(qs, "path") or "/")
     if sec == "reality" and not p["pbk"]:
         raise VpnError("Reality: нет публичного ключа (pbk)")
     if net == "grpc" and not p["service_name"]:
@@ -166,7 +182,7 @@ def _b64(s: str) -> bytes:
 def _net(qs_net: str) -> str:
     net = (qs_net or "tcp").lower()
     if net in ("xhttp", "splithttp"):
-        raise VpnError("Транспорт xhttp не поддерживается sing-box")
+        raise VpnError("Транспорт xhttp поддерживается только для VLESS")
     if net == "h2":
         net = "http"
     if net not in ("tcp", "ws", "grpc", "httpupgrade", "http"):
@@ -357,9 +373,31 @@ def _transport(p: dict) -> dict | None:
     return None
 
 
-def outbound(spec: dict, tag: str) -> tuple[str, dict]:
-    """('outbounds'|'endpoints', объект sing-box)."""
+def is_xhttp(spec: dict) -> bool:
+    return spec.get("protocol") == "vless" and spec.get("p", {}).get("network") == "xhttp"
+
+
+def xhttp_ports(specs: list[dict]) -> dict[str, int]:
+    """Стабильные локальные порты моста для включённых xhttp-узлов: от хэша id, коллизии разрешаются по порядку id."""
+    ports: dict[str, int] = {}
+    taken: set[int] = set()
+    for s in sorted((x for x in specs if x.get("enabled", True) and is_xhttp(x)), key=lambda x: x["id"]):
+        port = XHTTP_BASE + int(hashlib.sha1(s["id"].encode()).hexdigest()[:8], 16) % XHTTP_SPAN
+        while port in taken:
+            port = XHTTP_BASE + (port - XHTTP_BASE + 1) % XHTTP_SPAN
+        taken.add(port)
+        ports[s["id"]] = port
+    return ports
+
+
+def outbound(spec: dict, tag: str, ports: dict[str, int] | None = None) -> tuple[str, dict]:
+    """('outbounds'|'endpoints', объект sing-box). ports — порты Xray-моста (xhttp_ports)."""
     p, proto = spec["p"], spec["protocol"]
+    if is_xhttp(spec):  # sing-box не умеет xhttp: трафик уходит в локальный SOCKS Xray, а тот — на сервер
+        port = (ports or {}).get(spec.get("id", ""))
+        if not port:
+            raise VpnError("xhttp-узел без порта моста")
+        return "outbounds", {"type": "socks", "tag": tag, "server": "127.0.0.1", "server_port": port, "version": "5"}
     base = {"tag": tag, "server": spec["server"], "server_port": spec["port"]}
     if proto in ("vless", "vmess", "trojan"):
         if proto == "vless":
@@ -527,8 +565,9 @@ def render_config(specs: list[dict], groups: list[dict], selected: dict[str, str
     active = [s for s in specs if s.get("enabled", True)]
     outs: list[dict] = [{"type": "direct", "tag": "direct"}]
     eps: list[dict] = []
+    bridge = xhttp_ports(active)
     for s in active:
-        kind, o = outbound(s, s["name"])
+        kind, o = outbound(s, s["name"], bridge)
         (eps if kind == "endpoints" else outs).append(o)
     by_tag = {g["tag"]: g for g in groups}
     for g in groups:
@@ -560,6 +599,43 @@ def render_config(specs: list[dict], groups: list[dict], selected: dict[str, str
     if rule_sets:
         cfg["route"]["rule_set"] = rule_sets
     return cfg
+
+
+def render_xray(specs: list[dict]) -> dict | None:
+    """Конфиг Xray-моста для xhttp-узлов: на каждый узел — свой SOCKS-вход на 127.0.0.1 и свой исходящий VLESS.
+    Возвращает None, если xhttp-узлов нет (службу Xray тогда не держим)."""
+    active = [s for s in specs if s.get("enabled", True) and is_xhttp(s)]
+    if not active:
+        return None
+    ports = xhttp_ports(active)
+    inbounds, outbounds, rules = [], [], []
+    for s in sorted(active, key=lambda x: x["id"]):
+        p, sid = s["p"], s["id"]
+        xs: dict = {"path": p.get("path") or "/", "mode": p.get("mode") or "auto"}
+        if p.get("host"):
+            xs["host"] = p["host"]
+        if p.get("extra"):
+            xs["extra"] = json.loads(p["extra"])
+        sec = p.get("security", "none")
+        ss: dict = {"network": "xhttp", "xhttpSettings": xs, "security": sec}
+        if sec == "tls":
+            tls: dict = {"serverName": p.get("sni") or s["server"], "fingerprint": p.get("fp") or "chrome"}
+            if p.get("alpn"):
+                tls["alpn"] = [a for a in p["alpn"].split(",") if a]
+            if p.get("insecure"):
+                tls["allowInsecure"] = True
+            ss["tlsSettings"] = tls
+        elif sec == "reality":
+            ss["realitySettings"] = {"serverName": p.get("sni") or s["server"], "fingerprint": p.get("fp") or "chrome", "publicKey": p["pbk"],
+                                     "shortId": p.get("sid", ""), "spiderX": p.get("spx") or ""}
+        user = {"id": p["uuid"], "encryption": p.get("encryption") or "none"}
+        if p.get("flow"):
+            user["flow"] = p["flow"]
+        inbounds.append({"tag": f"in-{sid}", "listen": "127.0.0.1", "port": ports[sid], "protocol": "socks", "settings": {"auth": "noauth", "udp": True}})
+        outbounds.append({"tag": f"out-{sid}", "protocol": "vless", "settings": {"vnext": [{"address": s["server"], "port": s["port"], "users": [user]}]},
+                          "streamSettings": ss})
+        rules.append({"type": "field", "inboundTag": [f"in-{sid}"], "outboundTag": f"out-{sid}"})
+    return {"log": {"loglevel": "warning"}, "inbounds": inbounds, "outbounds": outbounds, "routing": {"domainStrategy": "AsIs", "rules": rules}}
 
 
 def render_dnsmasq(domains: list[str]) -> str:

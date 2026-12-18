@@ -131,6 +131,18 @@ class MockBackend(Backend):
         self._chosen = {**(self._chosen or {}), group: name}
         return True
 
+    async def node_speed(self, specs: list[dict]) -> dict[str, dict]:
+        out = {}
+        for s in specs:
+            n = s["name"].lower()
+            if "slow" in n:
+                out[s["id"]] = {"mbps": 3.2, "mb": 2.0, "detail": ""}
+            elif any(k in n for k in ("dead", "down", "cut")):
+                out[s["id"]] = {"mbps": None, "mb": 0.0, "detail": "узел не отвечает"}
+            else:
+                out[s["id"]] = {"mbps": float(40 + sum(map(ord, s["name"])) % 160), "mb": 30.0, "detail": ""}
+        return out
+
     async def node_health(self, specs: list[dict], targets: list | None = None) -> dict[str, dict]:
         """Имитация: по имени узла — «dead» → адрес заблокирован, «cut» → обрыв на 16–32 КБ, «down» → не отвечает."""
         out = {}
