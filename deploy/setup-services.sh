@@ -32,6 +32,7 @@ TMP=$(mktemp)
     echo "netpanel ALL=(root) NOPASSWD: $SC start $u.service, $SC stop $u.service, $SC reload $u.service, $SC restart $u.service, $SC enable $u.service, $SC enable --now $u.service, $SC disable --now $u.service"
   done
   echo "netpanel ALL=(root) NOPASSWD: $SC restart dnsmasq.service"
+  echo "netpanel ALL=(root) NOPASSWD: /usr/local/lib/netpanel/vpn-net.sh tg on, /usr/local/lib/netpanel/vpn-net.sh tg off"
   for c in off c1 c2 c3 c4 c5 c6 c7 c8 c9; do echo "netpanel ALL=(root) NOPASSWD: /usr/local/lib/netpanel/zapret-calls.sh $c"; done
   JC=$(command -v journalctl || echo /usr/bin/journalctl)
   echo "netpanel ALL=(root) NOPASSWD: $JC -u tg-ws-proxy.service -n 30 --no-pager -o cat"

@@ -911,6 +911,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cfg = vpnlib.render_config(sp, groups, store.get_setting("vpn_selected", {}), secret, f"{s.singbox_dir}", ip_route,
                                    {tag_of(r) for r in vpn_ok})
         files["singbox/config.json"] = json.dumps(cfg, indent=2, ensure_ascii=False)
+        files["policy/tg-vpn"] = "1" if ip_route else "0"
         files["dnsmasq/netpanel-vpn.conf"] = vpnlib.render_dnsmasq(
             [r.domain for r in vpn_ok if "/" not in r.domain and not r.domain.replace(".", "").isdigit()])
         for rel, content in files.items():

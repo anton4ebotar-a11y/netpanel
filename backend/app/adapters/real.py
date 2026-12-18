@@ -679,6 +679,8 @@ class RealBackend(Backend):
         rc, _ = await _run("sudo", "-n", "systemctl", "reload", "sing-box.service", timeout=15)
         if rc != 0:
             notes.append("служба sing-box не запущена, конфиг применится при её включении")
+        if "policy/tg-vpn" in files:  # подсети Telegram перехватываются только при включённом «Telegram через VPN»
+            await _run("sudo", "-n", "/usr/local/lib/netpanel/vpn-net.sh", "tg", "on" if files["policy/tg-vpn"] == "1" else "off", timeout=10)
         dn = await self._apply_dnsmasq(files.get("dnsmasq/netpanel-vpn.conf", ""))
         if dn:
             notes.append(dn)
