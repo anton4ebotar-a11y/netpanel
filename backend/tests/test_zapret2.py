@@ -128,3 +128,30 @@ def test_real_apply_writes_lists(tmp_path):
         assert "yt.example.com" in (z / "ipset" / "hostlist-s2.txt").read_text()
         assert (z / "ipset" / "hostlist-all.txt").exists()
         assert c.get("/api/zapret", headers=H).json()["installed"] is True
+
+
+@pytest.mark.skipif(not Path(NFQWS2).exists(), reason="нет собранного nfqws2")
+def test_every_calls_strategy_parses_with_real_nfqws2():
+    """Каждая стратегия звонков/Discord принимается настоящим nfqws2 и попадает под ограничения скрипта и sudoers."""
+    import re
+    from app.zapret2 import load_calls
+    lua = Path(os.getenv("ZAPRET2_LUA", "/tmp/zt/lua"))
+    if not lua.exists():
+        pytest.skip("нет lua-скриптов zapret2")
+    import tempfile
+    d = tempfile.mkdtemp(prefix="z2lists")
+    os.chmod(d, 0o755)
+    write_lists(d, load_catalog(), {})
+    init = [f"--lua-init=@{lua}/{n}.lua" for n in ("zapret-lib", "zapret-antidpi", "zapret-auto")]
+    calls = load_calls()
+    ids = [c["id"] for c in calls]
+    assert len(set(ids)) == len(ids) and len(ids) >= 12
+    helper = (Path(__file__).parents[2] / "deploy" / "zapret-calls.sh").read_text()
+    sudoers = (Path(__file__).parents[2] / "deploy" / "setup-services.sh").read_text()
+    for c in calls:
+        assert re.fullmatch(r"c[1-9]|c1[0-9]", c["id"]), c["id"]
+        assert f" {c['id']} " in sudoers, f"нет права sudo для {c['id']}"
+        opt = render_nfqws2_opt(load_catalog(), d, c["args"]).split()
+        r = subprocess.run([NFQWS2, "--dry-run", "--qnum=200", *init, *opt], capture_output=True, text=True, cwd=lua.parent)
+        assert r.returncode == 0, f"{c['id']}: " + r.stdout + r.stderr
+    assert "c1[0-9]" in helper

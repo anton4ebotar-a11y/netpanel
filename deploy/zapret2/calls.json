@@ -1,10 +1,14 @@
 [
-  {"id": "c1", "title": "STUN: fake ×2 (пример из документации zapret2)",
-   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2"},
-  {"id": "c2", "title": "STUN: fake ×4 с автоподбором TTL",
-   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=4:ip_autottl=-2,2-8"},
-  {"id": "c3", "title": "STUN: fake ×6",
-   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=6"},
-  {"id": "c4", "title": "STUN: fake ×2 с неверной контрольной суммой",
-   "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2:badsum"}
+  {"id": "c1", "title": "STUN: fake ×2 (пример из документации zapret2)", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2"},
+  {"id": "c2", "title": "STUN: fake ×4 с автоподбором TTL", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=4:ip_autottl=-2,2-8"},
+  {"id": "c3", "title": "STUN: fake ×6", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=6"},
+  {"id": "c4", "title": "STUN: fake ×2 с неверной контрольной суммой", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2:badsum"},
+  {"id": "c5", "title": "Discord: fake 64 нуля ×6 (классика nfqws)", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000:repeats=6"},
+  {"id": "c6", "title": "Discord: fake 64 нуля ×8, автоподбор TTL", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000:repeats=8:ip_autottl=-2,3-20"},
+  {"id": "c7", "title": "Discord: fake в виде QUIC ×6", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=fake_default_quic:repeats=6"},
+  {"id": "c8", "title": "Discord: fake в виде STUN-запроса ×6", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x000100002112a442000102030405060708090a0b:repeats=6"},
+  {"id": "c9", "title": "Discord: fake в виде запроса IP discovery (74 Б) ×6", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x0001004600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000:repeats=6"},
+  {"id": "c10", "title": "Discord: fake 64 нуля ×6, неверная контрольная сумма", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000:repeats=6:badsum"},
+  {"id": "c11", "title": "Discord: fake 64 нуля ×6, малый TTL (4)", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000:repeats=6:ip_ttl=4"},
+  {"id": "c12", "title": "Discord: комбо — IP discovery ×4 + STUN ×2, автоподбор TTL", "args": "--payload=wireguard_initiation,wireguard_cookie,stun,discord_ip_discovery --lua-desync=fake:blob=0x0001004600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000:repeats=4:ip_autottl=-2,3-20 --lua-desync=fake:blob=0x000100002112a442000102030405060708090a0b:repeats=2:ip_autottl=-2,3-20"}
 ]
