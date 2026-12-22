@@ -219,3 +219,8 @@ Workflow `.github/workflows/release.yml` проверит, что тег сов�
 
 - В «Звонки» (вкладка Zapret) добавлены стратегии **c5–c12** для голоса Discord/STUN: нули 64 байта (×6, ×8 с автоподбором TTL, с неверной контрольной суммой, с малым TTL), фейк в виде QUIC, в виде STUN-запроса, в виде запроса Discord IP discovery (74 Б) и комбо. Переключение откатывается само, если nfqws2 не запустился. После обновления: `sudo sh /opt/netpanel/current/deploy/setup-services.sh` (права sudo на новые идентификаторы).
 - **Где теряются пакеты голоса:** `sudo python3 /opt/netpanel/current/deploy/voice-loss.py --seconds 30` во время разговора (говорите и слушайте собеседника). Скрипт слушает LAN и WAN сразу, считает пропуски RTP seq и показывает: потери во входящем направлении до роутера, потери на самом роутере (zapret/nftables) и в каком направлении. Исходящие потери за роутером отсюда не видны — для них `iperf3 -u` с VPS в обе стороны (`-R` для входящего).
+
+## 0.15 — Android-клиент WireGuard со счётчиком потерь и спидтестом
+* `android/` — приложение для телефона: подключение к WireGuard-серверу мини-ПК (QR или файл из панели), счётчик потерь пакетов отдельно «к дому» и «от дома» с задержкой и джиттером, спидтест до дома и до интернета через туннель. Подробности и сборка — `android/README.md`. APK собирает GitHub Actions (workflow `android`) при каждом релизе.
+* `deploy/wg-probe.py`, `deploy/netpanel-probe.service`, `deploy/install-wg-probe.sh` — эхо-сервис (UDP 51821) и сервер спидтеста (TCP 51822) на 10.66.0.1, доступные только клиентам WireGuard. Ставятся командой `sudo sh /opt/netpanel/current/deploy/install-wg-probe.sh` (и входят в `install-wg-server.sh`).
+

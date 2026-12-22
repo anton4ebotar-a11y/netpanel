@@ -1,0 +1,23 @@
+[Unit]
+Description=NetPanel: эхо-сервис потерь и спидтест для клиентов WireGuard (10.66.0.1)
+After=network.target netpanel-wg.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/netpanel/wg-probe.py --bind 10.66.0.1
+Restart=always
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET
+MemoryMax=96M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,67 @@
+# Сборка Android-клиента (android/). Запускается вместе с релизом панели (тег v*) или вручную: Actions → android → Run workflow.
+# Готовый APK — в артефактах запуска и (если релиз уже создан) в файлах релиза.
+# Свой ключ подписи (по желанию, чтобы обновления ставились поверх): секреты репозитория
+#   ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD (см. android/README.md).
+# Без них APK подписывается отладочным ключом этого запуска: ставится, но следующую сборку придётся ставить после удаления прежней.
+name: android
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }   # нужен тестам: они проверяют приложение настоящим сервером deploy/wg-probe.py
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Версия
+        id: ver
+        run: |
+          V=$(tr -d '[:space:]' < VERSION)
+          IFS=. read -r MA MI PA <<< "$V"
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+          echo "code=$((MA*10000 + MI*100 + PA))" >> "$GITHUB_OUTPUT"
+      - name: Тесты ядра (протокол, подсчёт потерь, спидтест)
+        working-directory: android
+        run: chmod +x gradlew && ./gradlew :core:test --no-daemon --console=plain
+      - name: Ключ подписи
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            umask 077; printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "Подпись: свой ключ"
+          else
+            echo "::warning::Нет секрета ANDROID_KEYSTORE_B64 — APK подписан отладочным ключом"
+          fi
+      - name: Сборка APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon --console=plain -PappVersion=${{ steps.ver.outputs.name }} -PappCode=${{ steps.ver.outputs.code }}
+          cp app/build/outputs/apk/release/app-release.apk "netpanel-wg-${{ steps.ver.outputs.name }}.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netpanel-wg-${{ steps.ver.outputs.name }}
+          path: android/netpanel-wg-*.apk
+      - name: Добавить APK в релиз
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 30); do   # релиз панели создаёт другой workflow, подождём его
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break
+            sleep 30
+          done
+          gh release upload "$GITHUB_REF_NAME" android/netpanel-wg-*.apk --clobber

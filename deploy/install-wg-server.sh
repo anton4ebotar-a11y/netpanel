@@ -48,6 +48,9 @@ if ! dnsmasq --test >/dev/null 2>&1; then
 fi
 rm -f "$CONF.bak"
 
+echo "== Эхо-сервис и спидтест для Android-клиента"
+sh "$HERE/install-wg-probe.sh"
+
 echo "== Права панели"
 sh "$HERE/setup-services.sh"
 systemctl daemon-reload
