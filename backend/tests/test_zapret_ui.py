@@ -327,3 +327,122 @@ def test_every_calls_strategy_parses_with_real_nfqws2():
         r = _sp.run([_NFQ, "--dry-run", "--qnum=200", *init, *opt], capture_output=True, text=True, cwd=lua.parent)
         assert r.returncode == 0, (c["id"], r.stdout + r.stderr)
         assert f"we have {len(load_catalog()) + 3} user defined desync profile" in r.stdout, r.stdout
+
+
+# ---- резолвер опрашивает все DNS сразу ----
+def _fake_dns_servers(behaviours, tcp_only=()):
+    """behaviours: {ip: список A-адресов | None (молчит)}. UDP и TCP на одном порту; возвращает порт."""
+    import socket
+    import struct
+    import threading
+
+    def answer(data, ips):
+        q = data[12:]
+        question = q[:q.index(b"\x00") + 5]
+        rr = b"".join(b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes(int(x) for x in ip.split(".")) for ip in ips)
+        return data[:2] + b"\x81\x80" + struct.pack(">HHHH", 1, len(ips), 0, 0) + question + rr
+
+    first = next(iter(behaviours))
+    u0 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u0.bind((first, 0))
+    port = u0.getsockname()[1]
+    socks = {first: u0}
+    for ip in list(behaviours)[1:]:
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.bind((ip, port))
+        socks[ip] = u
+    keep = []
+
+    def udp_loop(ip, sock):
+        while True:
+            try:
+                data, addr = sock.recvfrom(512)
+            except OSError:
+                return
+            if behaviours[ip] is not None and ip not in tcp_only:
+                try:
+                    sock.sendto(answer(data, behaviours[ip]), addr)
+                except OSError:
+                    return
+
+    def tcp_loop(ip):
+        t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t.bind((ip, port))
+        t.listen(4)
+        keep.append(t)
+        while True:
+            try:
+                c, _ = t.accept()
+            except OSError:
+                return
+            n = struct.unpack(">H", c.recv(2))[0]
+            data = c.recv(n)
+            ips = behaviours[ip]
+            if ips is not None:
+                r = answer(data, ips)
+                c.sendall(struct.pack(">H", len(r)) + r)
+            c.close()
+
+    for ip, sock in socks.items():
+        threading.Thread(target=udp_loop, args=(ip, sock), daemon=True).start()
+        threading.Thread(target=tcp_loop, args=(ip,), daemon=True).start()
+    keep.extend(socks.values())
+    return port, keep
+
+
+def test_resolve_v4_asks_all_dns_when_local_is_empty(monkeypatch):
+    import time
+    from app import probe
+    port, keep = _fake_dns_servers({
+        "127.0.0.2": [],                   # dnsmasq роутера: пустой ответ (перехват)
+        "127.0.0.3": None,                 # публичный DNS молчит
+        "127.0.0.4": ["93.184.216.34"],    # 9.9.9.9-подобный: отвечает честно
+        "127.0.0.5": ["93.184.216.34", "127.0.0.1", "10.1.2.3"],   # ещё один: мусор в ответе не берём
+    })
+    monkeypatch.setattr(probe, "DNS_PORT", port)
+    t0 = time.monotonic()
+    ips = probe.resolve_v4("example.com", "127.0.0.2", extra=["127.0.0.3", "127.0.0.4", "127.0.0.5"], timeout=1.0)
+    assert ips == ["93.184.216.34"]
+    assert time.monotonic() - t0 < 2.0     # молчащий сервер не задерживает ответ дольше таймаута
+    [k.close() for k in keep]
+
+
+def test_resolve_v4_local_answer_wins_and_is_not_delayed(monkeypatch):
+    import time
+    from app import probe
+    port, keep = _fake_dns_servers({"127.0.0.2": ["1.2.3.4"], "127.0.0.3": None, "127.0.0.4": ["5.6.7.8"]})
+    monkeypatch.setattr(probe, "DNS_PORT", port)
+    t0 = time.monotonic()
+    ips = probe.resolve_v4("example.com", "127.0.0.2", extra=["127.0.0.3", "127.0.0.4"], timeout=1.0)
+    assert ips[0] == "1.2.3.4"             # клиенты сети видят именно ответ dnsmasq
+    assert time.monotonic() - t0 < 0.8     # не ждём молчащего
+    [k.close() for k in keep]
+
+
+def test_resolve_v4_prefers_addresses_many_servers_agree_on(monkeypatch):
+    from app import probe
+    port, keep = _fake_dns_servers({"127.0.0.2": [], "127.0.0.3": ["6.6.6.6"], "127.0.0.4": ["7.7.7.7"], "127.0.0.5": ["7.7.7.7"]})
+    monkeypatch.setattr(probe, "DNS_PORT", port)
+    ips = probe.resolve_v4("example.com", "127.0.0.2", extra=["127.0.0.3", "127.0.0.4", "127.0.0.5"], timeout=1.0)
+    assert ips[0] == "7.7.7.7" and set(ips) == {"6.6.6.6", "7.7.7.7"}
+    [k.close() for k in keep]
+
+
+def test_resolve_v4_falls_back_to_tcp_when_udp_is_intercepted(monkeypatch):
+    from app import probe
+    # UDP-ответов нет совсем (перехват), по TCP сервер отвечает
+    port, keep = _fake_dns_servers({"127.0.0.2": None, "127.0.0.3": ["8.8.4.4"]}, tcp_only=("127.0.0.3",))
+    monkeypatch.setattr(probe, "DNS_PORT", port)
+    ips = probe.resolve_v4("example.com", "127.0.0.2", extra=["127.0.0.3"], timeout=0.6)
+    assert ips == ["8.8.4.4"]
+    [k.close() for k in keep]
+
+
+def test_resolve_v4_nothing_anywhere_is_empty(monkeypatch):
+    from app import probe
+    port, keep = _fake_dns_servers({"127.0.0.2": [], "127.0.0.3": []})
+    monkeypatch.setattr(probe, "DNS_PORT", port)
+    monkeypatch.setattr(probe.socket, "getaddrinfo", lambda *a, **k: [])
+    assert probe.resolve_v4("example.com", "127.0.0.2", extra=["127.0.0.3"], timeout=0.5) == []
+    [k.close() for k in keep]

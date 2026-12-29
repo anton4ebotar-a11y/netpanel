@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import errno
+import ipaddress
+import queue
 import socket
 import ssl
 import struct
+import threading
 import time
 from dataclasses import dataclass
 
@@ -33,17 +36,22 @@ ALT_HOSTS = {
 }
 
 
-def dns_a(host: str, server: str = "127.0.0.1", timeout: float = 2.5) -> list[str]:
-    """A-записи через конкретный DNS-сервер (dnsmasq роутера): так мы видим то же, что клиенты сети."""
+DNS_PORT = 53
+# Публичные DNS, которые опрашиваем параллельно с dnsmasq роутера. Часть из них провайдер/РКН перехватывает (ответ пустой
+# или подменён), а 9.9.9.9 пока отвечает честно — поэтому спрашиваем всех сразу и берём то, что вернулось.
+PUBLIC_DNS = ("9.9.9.9", "149.112.112.112", "1.1.1.1", "8.8.8.8", "77.88.8.8", "94.140.14.14")
+DNS_GRACE = 0.25  # после первого содержательного ответа ждём остальных ещё столько секунд
+
+
+def _query(host: str) -> tuple[int, bytes]:
     qid = int(time.time() * 1000) & 0xFFFF
     q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
     for part in host.strip(".").split("."):
         q += bytes([len(part)]) + part.encode("idna")
-    q += b"\x00" + struct.pack(">HH", 1, 1)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.settimeout(timeout)
-        s.sendto(q, (server, 53))
-        data = s.recv(4096)
+    return qid, q + b"\x00" + struct.pack(">HH", 1, 1)
+
+
+def _parse_a(data: bytes, qid: int) -> list[str]:
     if len(data) < 12 or struct.unpack(">H", data[:2])[0] != qid:
         return []
     an = struct.unpack(">H", data[6:8])[0]
@@ -71,6 +79,60 @@ def dns_a(host: str, server: str = "127.0.0.1", timeout: float = 2.5) -> list[st
     return out
 
 
+def dns_a_tcp(host: str, server: str, timeout: float = 2.5) -> list[str]:
+    """То же по TCP: перехватчики чаще трогают UDP/53, а TCP/53 нередко проходит."""
+    qid, q = _query(host)
+    with socket.create_connection((server, DNS_PORT), timeout=timeout) as s:
+        s.settimeout(timeout)
+        s.sendall(struct.pack(">H", len(q)) + q)
+        head = b""
+        while len(head) < 2:
+            part = s.recv(2 - len(head))
+            if not part:
+                return []
+            head += part
+        need, data = struct.unpack(">H", head)[0], b""
+        while len(data) < need:
+            part = s.recv(need - len(data))
+            if not part:
+                break
+            data += part
+    return _parse_a(data, qid)
+
+
+def _good_ip(ip: str) -> bool:
+    """Отбрасываем заведомо негодные адреса из ответов (заглушки 0.0.0.0/127.0.0.1, частные, мультикаст)."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return a.is_global and not a.is_multicast and not a.is_reserved
+
+
+def _ask(host: str, server: str, timeout: float) -> list[str]:
+    """Один сервер: сначала UDP, при тишине или пустом ответе — TCP."""
+    try:
+        ips = dns_a(host, server, timeout)
+        if ips:
+            return ips
+    except OSError:
+        pass
+    try:
+        return dns_a_tcp(host, server, timeout)
+    except OSError:
+        return []
+
+
+def dns_a(host: str, server: str = "127.0.0.1", timeout: float = 2.5) -> list[str]:
+    """A-записи через конкретный DNS-сервер по UDP. Бросает OSError при тишине."""
+    qid, q = _query(host)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.sendto(q, (server, DNS_PORT))
+        data = s.recv(4096)
+    return _parse_a(data, qid)
+
+
 def _err_name(e: OSError) -> str:
     if isinstance(e, socket.timeout) or isinstance(e, TimeoutError):
         return "таймаут"
@@ -78,20 +140,48 @@ def _err_name(e: OSError) -> str:
             errno.ECONNRESET: "сброс"}.get(e.errno, e.strerror or "ошибка")
 
 
-def resolve_v4(host: str, dns_server: str | None = "127.0.0.1") -> list[str]:
-    ips: list[str] = []
-    if dns_server:
-        try:
-            ips += dns_a(host, dns_server)
+def resolve_v4(host: str, dns_server: str | None = "127.0.0.1", extra: tuple[str, ...] | list[str] | None = None,
+               timeout: float = 2.5) -> list[str]:
+    """IPv4-адреса хоста: спрашиваем ВСЕ DNS сразу (dnsmasq роутера и публичные) и берём то, что вернулось.
+    Первыми идут адреса dnsmasq (их видят клиенты сети), дальше — найденные у остальных: чем больше серверов
+    согласны с адресом, тем он раньше. Если dnsmasq ответил, не ждём остальных; если нет — ждём первого
+    содержательного ответа и ещё чуть-чуть, чтобы собрать согласие."""
+    servers = ([dns_server] if dns_server else []) + [x for x in (PUBLIC_DNS if extra is None else extra) if x != dns_server]
+    answers: dict[str, list[str]] = {}
+    if servers:
+        q: queue.Queue = queue.Queue()
+        for srv in servers:
+            threading.Thread(target=lambda srv=srv: q.put((srv, _ask(host, srv, timeout))), daemon=True).start()
+        deadline = time.monotonic() + 2 * timeout + 0.5   # UDP, затем TCP
+        stop_at: float | None = None
+        for _ in servers:
+            wait = (deadline if stop_at is None else min(deadline, stop_at)) - time.monotonic()
+            if wait <= 0:
+                break
+            try:
+                srv, ips = q.get(timeout=wait)
+            except queue.Empty:
+                break
+            ips = [i for i in ips if _good_ip(i)]
+            answers[srv] = ips
+            if ips and srv == dns_server:
+                break
+            if ips and stop_at is None:
+                stop_at = time.monotonic() + DNS_GRACE
+    out: list[str] = list(answers.get(dns_server or "", []))
+    votes: dict[str, int] = {}
+    for ips in answers.values():
+        for ip in dict.fromkeys(ips):
+            votes[ip] = votes.get(ip, 0) + 1
+    out += [ip for ip, _ in sorted(votes.items(), key=lambda kv: -kv[1]) if ip not in out]
+    if not out:
+        try:  # системный резолвер — запасной путь; только IPv4 (zapret IPv6 не обрабатывает)
+            for ai in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM):
+                if _good_ip(ai[4][0]) and ai[4][0] not in out:
+                    out.append(ai[4][0])
         except OSError:
             pass
-    try:  # системный резолвер — запасной путь; только IPv4 (zapret IPv6 не обрабатывает)
-        for ai in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM):
-            if ai[4][0] not in ips:
-                ips.append(ai[4][0])
-    except OSError:
-        pass
-    return ips
+    return out
 
 
 class SocksError(OSError):
@@ -187,7 +277,7 @@ def smart_probe(domain: str, dns_server: str | None = "127.0.0.1", max_ips: int 
     for h in hosts:
         ips = resolve_v4(h, dns_server)
         if not ips:
-            last = last if last and last.method != "dns" else ProbeResult(False, None, 0, f"{h}: DNS не вернул IPv4-адрес", "dns")
+            last = last if last and last.method != "dns" else ProbeResult(False, None, 0, f"{h}: ни один DNS не вернул IPv4-адрес", "dns")
             continue
         for ip in ips[:max_ips]:
             r = deep_probe(h, ip=ip, connect_timeout=3.5)
