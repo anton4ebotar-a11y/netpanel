@@ -950,6 +950,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         files["xray/config.json"] = json.dumps(xcfg, indent=2, ensure_ascii=False) if xcfg else ""
         files["dnsmasq/netpanel-vpn.conf"] = vpnlib.render_dnsmasq(
             [r.domain for r in vpn_ok if "/" not in r.domain and not r.domain.replace(".", "").isdigit()])
+        files["dnsmasq/netpanel-vpn.conf"] += vpnlib.render_dnsmasq_dns(routes_now, dns_cfg())
         for rel, content in files.items():
             path = os.path.join(s.out_dir, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)

@@ -446,3 +446,19 @@ def test_resolve_v4_nothing_anywhere_is_empty(monkeypatch):
     monkeypatch.setattr(probe.socket, "getaddrinfo", lambda *a, **k: [])
     assert probe.resolve_v4("example.com", "127.0.0.2", extra=["127.0.0.3"], timeout=0.5) == []
     [k.close() for k in keep]
+
+
+def test_dnsmasq_dns_per_domain():
+    from app import vpn
+    from app.models import Route, default_dns
+    cfg = default_dns()
+    routes = [Route(domain="googlevideo.com", mode="direct", dns="doh-quad9"),
+              Route(domain="ya.ru", mode="direct", dns="provider"),
+              Route(domain="x.org", mode="direct"),
+              Route(domain="1.2.3.0/24", mode="direct", dns="doh-quad9")]
+    out = vpn.render_dnsmasq_dns(routes, cfg)
+    assert "server=/googlevideo.com/9.9.9.9" in out and "server=/googlevideo.com/149.112.112.112" in out
+    assert "ya.ru" not in out and "x.org" not in out and "1.2.3.0" not in out
+    assert vpn.render_dnsmasq_dns([], cfg) == ""
+    assert vpn.plain_dns("https://dns.quad9.net/dns-query") == ("9.9.9.9", "149.112.112.112")
+    assert vpn.plain_dns("dhcp") == () and vpn.plain_dns("tls://unknown.example") == ()

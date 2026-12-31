@@ -646,6 +646,51 @@ def render_dnsmasq(domains: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# DoH/DoT-серверы панели → обычный DNS-адрес тех же провайдеров (dnsmasq не умеет DoH/DoT)
+PLAIN_DNS = {
+    "cloudflare-dns.com": ("1.1.1.1", "1.0.0.1"),
+    "one.one.one.one": ("1.1.1.1", "1.0.0.1"),
+    "dns.quad9.net": ("9.9.9.9", "149.112.112.112"),
+    "dns.google": ("8.8.8.8", "8.8.4.4"),
+    "common.dot.dns.yandex.net": ("77.88.8.8", "77.88.8.1"),
+    "dns.adguard-dns.com": ("94.140.14.14", "94.140.15.15"),
+}
+
+
+def plain_dns(address: str) -> tuple[str, ...]:
+    """Адрес upstream из настроек → IP для dnsmasq; пусто, если превратить нельзя (dhcp/неизвестный хост)."""
+    import ipaddress
+    import re
+    a = (address or "").strip()
+    if not a or a == "dhcp":
+        return ()
+    host = re.sub(r"^[a-z]+://", "", a).split("/")[0]
+    if host.startswith("["):
+        return ()
+    host, _, port = host.partition(":")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return PLAIN_DNS.get(host.lower(), ())
+    if ip.version != 4:
+        return ()
+    return (f"{host}#{port}" if port and a.split("://")[0] in ("udp", "") else host,)
+
+
+def render_dnsmasq_dns(routes, cfg) -> str:
+    """Домены с выбранным в таблице DNS получают в dnsmasq свой upstream: server=/домен/IP."""
+    addr = {u.name: u.address for u in cfg.upstreams if u.enabled} if cfg else {}
+    lines = []
+    for r in sorted(routes, key=lambda x: x.domain):
+        if not r.dns or "/" in r.domain or r.domain.replace(".", "").isdigit():
+            continue
+        for ip in plain_dns(addr.get(r.dns, "" if cfg else r.dns)):
+            lines.append(f"server=/{r.domain}/{ip}")
+    if not lines:
+        return ""
+    return "# NetPanel: DNS-сервер, выбранный для домена в таблице\n" + "\n".join(lines) + "\n"
+
+
 def main(argv: list[str]) -> int:
     """python -m app.vpn init-config <каталог sing-box>  → пустой рабочий конфиг (если ещё нет)"""
     import json
